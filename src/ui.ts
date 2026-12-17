@@ -1,0 +1,33 @@
+import {ButtonStyle,MessageFlags,ComponentType,PermissionFlagsBits as P} from 'discord.js';
+import type {Panel,Ticket} from './db.js';
+import {ticketNumber,escapeText} from './core.js';
+export const v2=MessageFlags.IsComponentsV2;
+export const privateV2=v2|MessageFlags.Ephemeral;
+export const line=(content:string)=>({type:ComponentType.TextDisplay,content:content.slice(0,4000)});
+export const sep=()=>({type:ComponentType.Separator,divider:true,spacing:1});
+export const button=(custom_id:string,label:string,style=ButtonStyle.Secondary,disabled=false)=>({type:ComponentType.Button,custom_id,label,style,disabled});
+export const row=(...components:any[])=>({type:ComponentType.ActionRow,components});
+export const select=(custom_id:string,placeholder:string,options:{label:string;value:string;description?:string}[])=>row({type:ComponentType.StringSelect,custom_id,placeholder,options});
+export const card=(title:string,body:string,controls:any[]=[],color=0x5865f2)=>({components:[{type:ComponentType.Container,accent_color:color,components:[line('## '+title.slice(0,150)),sep(),line(body.slice(0,3700)),...(controls.length?[sep(),...controls]:[])]}],allowedMentions:{parse:[]}});
+export const opener=(p:Panel)=>card(p.title,p.description,[row(button('open:'+p.id,p.button_label,ButtonStyle.Primary))],p.color);
+export const header=(t:Ticket,p:Panel)=>{
+ const closed=t.status!=='open';
+ const body=[p.welcome,'','**Opened by:** <@'+t.owner_id+'>','**Assigned reviewer:** '+(t.claimed_by?'<@'+t.claimed_by+'>':'Unclaimed'),'**Status:** '+(closed?t.status:(t.locked?'Locked':t.waiting?'Awaiting response':'Open')),'**Priority:** '+t.priority,(t.escalated?'**Escalated to management**':''),'','**Question:** '+escapeText(p.question),'**Appeal:** '+escapeText(t.answer)].filter(Boolean).join('\n');
+ return card('Appeal #'+ticketNumber(t.id),body,[row(button('ticket:claim:'+t.id,t.claimed_by?'Unclaim':'Claim'),button('ticket:manage:'+t.id,'Manage'),button('ticket:close:'+t.id,'Close',ButtonStyle.Danger,closed))],closed?0xb34444:p.color);
+};
+export const basicView=[P.ViewChannel,P.ReadMessageHistory];
+export const canTalk=[...basicView,P.SendMessages,P.AttachFiles,P.EmbedLinks,P.AddReactions];
+export const denyTalk=[P.SendMessages,P.SendMessagesInThreads,P.CreatePublicThreads,P.CreatePrivateThreads,P.AddReactions];
+export function overwrites(guildId:string,botId:string,t:Ticket,p:Panel,managerRoles:string[]){
+ const map=new Map<string,any>();
+ map.set(guildId,{id:guildId,type:0,deny:[P.ViewChannel]});
+ const managers=managerRoles.filter(x=>x!==guildId);
+ if(t.status==='open'||t.status==='pending'){
+  for(const id of p.staff_roles.filter(r=>r!==guildId))map.set(id,{id,type:0,allow:canTalk,deny:[P.CreatePublicThreads,P.CreatePrivateThreads]});
+  for(const id of [t.owner_id,...t.participants])map.set(id,{id,type:1,allow:t.locked?basicView:canTalk,deny:t.locked?denyTalk:[P.CreatePublicThreads,P.CreatePrivateThreads]});
+ }
+ for(const id of managers)map.set(id,{id,type:0,allow:canTalk});
+ if(t.status==='closed'||t.status==='deleted'||t.status==='closing')for(const id of [t.owner_id,...t.participants])map.set(id,{id,type:1,deny:[P.ViewChannel]});
+ map.set(botId,{id:botId,type:1,allow:[...canTalk,P.ManageChannels,P.ManageMessages,P.ManageRoles]});
+ return [...map.values()];
+}

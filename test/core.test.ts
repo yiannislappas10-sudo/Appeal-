@@ -1,0 +1,31 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {PermissionFlagsBits as P} from 'discord.js';
+import {tally,canReview,channelName,parseIds,cleanName} from '../src/core.js';
+import {overwrites,header,opener,card} from '../src/ui.js';
+import {commands} from '../src/commands.js';
+import {serial,type Ticket,type Panel} from '../src/db.js';
+const t={id:'1',guild_id:'guild',owner_id:'appellant',participants:['guest'],status:'open',claimed_by:null,locked:false,waiting:false,escalated:false,priority:'Normal',custom_name:null,answer:'test',panel_id:'1',channel_id:'channel',header_id:'header',close_reason:null,verdict:null,verdict_reason:null,created_at:new Date(),closed_at:null} satisfies Ticket;
+const p={id:'1',guild_id:'guild',title:'Appeal',description:'Open a ticket',button_label:'Open',color:1,welcome:'Welcome',question:'Reason?',category_id:'category',staff_roles:['staff'],max_open:1,cooldown:300,require_claim:false,channel_id:null,message_id:null,active:true} satisfies Panel;
+const perms=(ticket:Ticket)=>overwrites('guild','bot',ticket,p,['manager']);
+const get=(ticket:Ticket,id:string)=>perms(ticket).find(o=>o.id===id);
+test('default everyone denies view; explicit reviewer, owner and guest only',()=>{
+ assert.ok(get(t,'guild').deny.includes(P.ViewChannel));
+ for(const id of ['appellant','guest','staff','manager','bot'])assert.ok(get(t,id).allow.includes(P.ViewChannel));
+ assert.equal(get(t,'stranger'),undefined);
+});
+test('lock prevents participant messages, not reviewer messages',()=>{
+ const locked={...t,locked:true};assert.ok(get(locked,'appellant').deny.includes(P.SendMessages));assert.ok(get(locked,'guest').deny.includes(P.SendMessages));assert.ok(get(locked,'staff').allow.includes(P.SendMessages));
+});
+test('closed, closing and deleted cases deny participants and omit staff',()=>{
+ for(const status of ['closed','closing','deleted']){const c={...t,status};assert.equal(get(c,'staff'),undefined);assert.ok(get(c,'appellant').deny.includes(P.ViewChannel));assert.ok(get(c,'guest').deny.includes(P.ViewChannel));assert.ok(get(c,'manager').allow.includes(P.ViewChannel));}
+});
+test('removed participant loses explicit access',()=>assert.equal(get({...t,participants:[]},'guest'),undefined));
+test('role based privilege, appellant conflict',()=>{assert.equal(canReview(false,['staff'],['staff'],'staffer','appellant'),true);assert.equal(canReview(false,[],['staff'],'guest','appellant'),false);assert.equal(canReview(true,['staff'],['staff'],'appellant','appellant'),false);});
+test('majority, quorum and abstentions',()=>{assert.equal(tally([{choice:'accept'}],2,51).recommendation,null);assert.equal(tally([{choice:'accept'},{choice:'abstain'}],2,51).recommendation,'accept');assert.equal(tally([{choice:'accept'},{choice:'deny'}],2,51).recommendation,null);assert.equal(tally([{choice:'accept'},{choice:'accept'},{choice:'deny'}],2,75).recommendation,null);});
+test('abstentions alone never decide',()=>assert.equal(tally([{choice:'abstain'},{choice:'abstain'}],2,51).recommendation,null));
+test('channel naming is deterministic and sanitized',()=>{assert.equal(channelName(t),'🟢・appeal-0001');assert.equal(channelName({...t,locked:true}),'🔒・appeal-0001');assert.equal(channelName({...t,status:'closed',locked:true}),'🔴・appeal-0001');assert.equal(channelName({...t,custom_name:'HELLO _ world'}),'🟢・hello-world-0001');});
+test('IDs are validated and deduplicated',()=>{const id='123456789012345678';assert.deepEqual(parseIds(id+' <@&'+id+'>'),[id]);assert.throws(()=>parseIds('everyone'));assert.equal(cleanName('../../secret'),'_.._secret');});
+test('Components V2 opener and header have container and no allowed mentions',()=>{for(const panel of [opener(p),header(t,p),card('x','y')]){assert.equal(panel.components[0].type,17);assert.deepEqual(panel.allowedMentions.parse,[]);}});
+test('all commands unique and valid',()=>{assert.equal(new Set(commands.map(c=>c.name)).size,commands.length);assert.ok(commands.some(c=>c.name==='ticket-manager'));assert.ok(commands.some(c=>c.name==='vote-results'));});
+test('same-ticket mutations are serialized even after error',async()=>{const order:number[]=[];const a=serial('x',async()=>{order.push(1);await new Promise(r=>setTimeout(r,5));order.push(2);throw Error('test');});const b=serial('x',async()=>order.push(3));await assert.rejects(a);await b;assert.deepEqual(order,[1,2,3]);});

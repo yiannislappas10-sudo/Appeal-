@@ -1,0 +1,455 @@
+import {Client,GatewayIntentBits,PermissionFlagsBits as P,ChannelType,MessageFlags,ButtonStyle,ModalBuilder,TextInputBuilder,TextInputStyle,ActionRowBuilder, type GuildMember,type Guild,type TextChannel} from 'discord.js';
+import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type Panel,type Ticket,type Config} from './db.js';
+import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
+import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices} from './core.js';
+import {commands} from './commands.js';
+import {collectTranscript,latestTranscript,managementRecord,archivedAttachment} from './archive.js';
+
+const token=process.env.DISCORD_TOKEN;
+if(!token||!process.env.DATABASE_URL){console.error('Set DISCORD_TOKEN and DATABASE_URL in Railway variables.');process.exit(1);}
+const client=new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.GuildMessages,GatewayIntentBits.MessageContent]});
+const noMentions={parse:[]};
+function withFiles(payload:ReturnType<typeof card>,files:any[]){
+ for(const f of files)payload.components[0].components.push({type:13,file:{url:'attachment://'+f.name}} as any);
+ return {...payload,files};
+}
+const botId=()=>client.user!.id;
+const err=(s:string):never=>{throw Error(s);};
+const idOnly=(s:string)=>{if(!/^\d{1,20}$/.test(s))err('Enter a valid case/panel ID.');return s;};
+const reply=async(i:any,title:string,body:string,controls:any[]=[],files:any[]=[])=>{
+ const payload=withFiles(card(title,body,controls),files);
+ if(i.deferred||i.replied)return i.editReply({...payload,flags:v2});
+ return i.reply({...payload,flags:privateV2});
+};
+const defer=async(i:any)=>{if(!i.deferred&&!i.replied)await i.deferReply({flags:MessageFlags.Ephemeral});};
+function modal(i:any,customId:string,title:string,fields:{id:string;label:string;value?:string;long?:boolean;max?:number;optional?:boolean}[]){
+ const m=new ModalBuilder().setCustomId(customId).setTitle(title.slice(0,45));
+ for(const f of fields){
+  const input=new TextInputBuilder().setCustomId(f.id).setLabel(f.label.slice(0,45)).setStyle(f.long?TextInputStyle.Paragraph:TextInputStyle.Short).setMaxLength(f.max??1000).setRequired(!f.optional);
+  if(f.value)input.setValue(f.value.slice(0,f.max??1000));
+  m.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
+ }
+ return i.showModal(m);
+}
+const val=(i:any,k:string)=>i.fields.getTextInputValue(k).trim();
+const s=(i:any,k:string)=>i.options.getString(k) as string|null;
+const actor=(i:any)=>i.user.id as string;
+async function context(i:any){
+ if(!i.inGuild())err('This command works only in a server.');
+ const g:Guild=i.guild??await client.guilds.fetch(i.guildId);
+ const member=await g.members.fetch({user:actor(i),force:true});
+ const cfg=await config(g.id);
+ const manager=member.id===g.ownerId||member.permissions.has(P.Administrator)||cfg.manager_roles.some(r=>member.roles.cache.has(r));
+ return {g,member,cfg,manager};
+}
+type Ctx=Awaited<ReturnType<typeof context>>;
+const managerOnly=(c:Ctx)=>{if(!c.manager)err('Management permission is required.');};
+const reviewer=(c:Ctx,t:Ticket,p:Panel)=>canReview(c.manager,[...c.member.roles.cache.keys()],p.staff_roles,c.member.id,t.owner_id);
+const reviewerOnly=(c:Ctx,t:Ticket,p:Panel)=>{if(!reviewer(c,t,p)||(!c.manager&&t.status!=='open'))err('You are not an authorized reviewer for this case.');};
+const openOnly=(t:Ticket)=>{if(t.status!=='open')err('This ticket is not open.');};
+async function getPanel(guild:string,id:string){return await panelById(guild,idOnly(id))??err('Panel not found.');}
+async function resolveTicket(i:any,c:Ctx,id?:string){
+ const t=id?await ticketById(c.g.id,idOnly(id)):await one<Ticket>('SELECT * FROM tickets WHERE guild_id=$1 AND channel_id=$2',[c.g.id,i.channelId]);
+ if(!t)err('Ticket not found. Use this inside a ticket or supply a case ID.');
+ return {t:t!,p:await getPanel(c.g.id,t!.panel_id)};
+}
+async function getChannel(g:Guild,t:Ticket):Promise<TextChannel>{
+ if(!t.channel_id)err('Ticket channel is unavailable.');
+ const ch=await g.channels.fetch(t.channel_id!);
+ if(ch?.type!==ChannelType.GuildText)err('Ticket channel is unavailable.');
+ return ch as TextChannel;
+}
+async function category(g:Guild,id:string){const ch=await g.channels.fetch(id);if(ch?.type!==ChannelType.GuildCategory)err('Select a category ID from this server.');return id;}
+async function textChannel(g:Guild,id:string){const ch=await g.channels.fetch(id);if(ch?.type!==ChannelType.GuildText)err('Select a text channel ID from this server.');return ch as TextChannel;}
+async function roles(g:Guild,value:string,required=true){
+ const ids=parseIds(value);
+ if(required&&!ids.length)err('At least one staff role is required.');
+ for(const id of ids){const r=await g.roles.fetch(id);if(!r||id===g.id)err('Staff roles must exist and cannot be @everyone.');}
+ return ids;
+}
+async function sync(c:Ctx,t:Ticket,p:Panel,rename=true){
+ const ch=await getChannel(c.g,t);
+ await ch.permissionOverwrites.set(overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles),'Appeal access update');
+ if(rename&&ch.name!==channelName(t))try{await ch.setName(channelName(t));}catch(e){console.warn('Channel name update failed',t.id);}
+ if(t.header_id)try{await ch.messages.edit(t.header_id,{...header(t,p),flags:v2} as any);}catch{console.warn('Header update failed',t.id);}
+ return ch;
+}
+async function setTicket(c:Ctx,t:Ticket,p:Panel,fields:Record<string,unknown>,action:string,detail='',syncUI=true){
+ const next={...t,...fields} as Ticket;
+ if(syncUI)await sync(c,next,p);
+ const updated=await patch<Ticket>('tickets','id',t.id,fields);
+ await audit(t.id,c.member.id,action,detail);
+ return updated;
+}
+async function privateArchiveChannel(c:Ctx,id:string){
+ const ch=await textChannel(c.g,id);
+ if(ch.permissionsFor(c.g.roles.everyone)?.has(P.ViewChannel))err('Archive channel must deny View Channel to @everyone.');
+ for(const o of ch.permissionOverwrites.cache.values()){
+  if(!o.allow.has(P.ViewChannel))continue;
+  if(o.id===botId()||c.cfg.manager_roles.includes(o.id))continue;
+  if(o.type===1){const member=await c.g.members.fetch(o.id).catch(()=>null);if(member&&(member.permissions.has(P.Administrator)||c.cfg.manager_roles.some(r=>member.roles.cache.has(r))))continue;}
+  err('Archive channel grants access to a non-management user or role.');
+ }
+ return ch;
+}
+async function register(){
+ if(process.env.DISCORD_GUILD_ID)await (await client.guilds.fetch(process.env.DISCORD_GUILD_ID)).commands.set(commands);
+ else await client.application!.commands.set(commands);
+}
+async function managerMenu(i:any,c:Ctx){
+ managerOnly(c);
+ return reply(i,'Ticket Manager','Create and publish ticket panels, manage access and configure private archives.',[
+ row(button('manager:create','Create Ticket Opener',ButtonStyle.Primary),button('manager:list','Manage Ticket Openers')),
+ row(button('manager:access','Permissions & Archives'),button('manager:voting','Voting Settings'))]);
+}
+async function panelList(i:any,c:Ctx){
+ const panels=(await query('SELECT * FROM panels WHERE guild_id=$1 ORDER BY id DESC LIMIT 25',[c.g.id])).rows as Panel[];
+ return reply(i,'Ticket Openers',panels.length?'Select a panel to edit or publish.':'No panels yet.',panels.length?[select('manager:pick','Select ticket opener',panels.map(p=>({label:p.title.slice(0,90)+' #'+p.id,value:p.id,description:p.active?'Enabled':'Disabled'}))),row(button('manager:create','Create Another'))]:[row(button('manager:create','Create Ticket Opener',ButtonStyle.Primary))]);
+}
+async function panelMenu(i:any,p:Panel){
+ return reply(i,'Manage opener #'+p.id,escapeText(p.title)+'\n'+escapeText(p.description)+'\n\n**Category:** <#'+p.category_id+'>\n**Staff:** '+p.staff_roles.map(r=>'<@&'+r+'>').join(', ')+'\n**Published:** '+(p.channel_id?'<#'+p.channel_id+'>':'Not yet')+'\n**Enabled:** '+p.active,[
+ row(button('panel:publish:'+p.id,'Publish',ButtonStyle.Primary),button('panel:preview:'+p.id,'Preview'),button('panel:edit:'+p.id,'Edit')),
+ row(button('panel:style:'+p.id,'Appearance'),button('panel:rules:'+p.id,'Rules & Access'),button('panel:duplicate:'+p.id,'Duplicate')),
+ row(button('panel:toggle:'+p.id,p.active?'Disable':'Enable',ButtonStyle.Secondary),button('manager:list','Back'))]);
+}
+async function managerAction(i:any,c:Ctx,action:string){
+ managerOnly(c);
+ if(action==='home')return managerMenu(i,c);
+ if(action==='list')return panelList(i,c);
+ if(action==='pick')return panelMenu(i,await getPanel(c.g.id,i.values[0]));
+ if(action==='create')return modal(i,'form:create','Create Ticket Opener',[{id:'title',label:'Panel title',max:100},{id:'desc',label:'Panel description',long:true,max:1500},{id:'category',label:'Destination category ID',max:25},{id:'staff',label:'Staff role IDs (space separated)',max:400},{id:'question',label:'Opening question',max:200}]);
+ if(action==='access')return modal(i,'form:access','Permissions and archives',[{id:'roles',label:'Management role IDs',value:c.cfg.manager_roles.join(' '),optional:true,max:400},{id:'channel',label:'Private archive channel ID (optional)',value:c.cfg.archive_channel||'',optional:true,max:25},{id:'category',label:'Archive category ID (optional)',value:c.cfg.archive_category||'',optional:true,max:25}]);
+ if(action==='voting')return modal(i,'form:voting','Voting settings',[{id:'quorum',label:'Minimum participation',value:String(c.cfg.quorum),max:4},{id:'threshold',label:'Majority percentage (51-100)',value:String(c.cfg.threshold),max:3},{id:'hours',label:'Vote duration in hours (1-168)',value:String(c.cfg.vote_hours),max:3}]);
+}
+async function panelAction(i:any,c:Ctx,action:string,id:string){
+ managerOnly(c);const p=await getPanel(c.g.id,id);
+ switch(action){
+ case 'publish':return modal(i,'form:publish:'+id,'Publish ticket opener',[{id:'channel',label:'Text channel ID',value:p.channel_id||'',max:25}]);
+ case 'preview':return i.reply({...opener(p),flags:privateV2}); // opening is rejected unless posted panel
+ case 'edit':return modal(i,'form:edit:'+id,'Edit ticket opener',[{id:'title',label:'Title',value:p.title,max:100},{id:'desc',label:'Description',value:p.description,long:true,max:1500},{id:'welcome',label:'Welcome message',value:p.welcome,long:true,max:500},{id:'question',label:'Opening question',value:p.question,max:200}]);
+ case 'style':return modal(i,'form:style:'+id,'Panel appearance',[{id:'label',label:'Button label',value:p.button_label,max:80},{id:'color',label:'Hex accent color',value:p.color.toString(16).padStart(6,'0'),max:7}]);
+ case 'rules':return modal(i,'form:rules:'+id,'Panel rules',[{id:'category',label:'Destination category ID',value:p.category_id,max:25},{id:'staff',label:'Staff role IDs',value:p.staff_roles.join(' '),max:400},{id:'max',label:'Maximum open tickets (1-10)',value:String(p.max_open),max:2},{id:'cooldown',label:'Opening cooldown (seconds)',value:String(p.cooldown),max:6},{id:'claim',label:'Require claim? yes/no',value:p.require_claim?'yes':'no',max:3}]);
+ case 'duplicate':{
+ const clone=(await one<Panel>('INSERT INTO panels(guild_id,title,description,button_label,color,welcome,question,category_id,staff_roles,max_open,cooldown,require_claim) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *',[p.guild_id,p.title.slice(0,90)+' Copy',p.description,p.button_label,p.color,p.welcome,p.question,p.category_id,p.staff_roles,p.max_open,p.cooldown,p.require_claim]))!;
+ return panelMenu(i,clone);}
+ case 'toggle':{const updated=await patch<Panel>('panels','id',p.id,{active:!p.active});await updatePublished(c,updated);return panelMenu(i,updated);}
+ }
+}
+async function updatePublished(c:Ctx,p:Panel){
+ if(!p.message_id||!p.channel_id)return;
+ const ch=await c.g.channels.fetch(p.channel_id).catch(()=>null);
+ if(ch?.type===ChannelType.GuildText)await ch.messages.edit(p.message_id,{...(p.active?opener(p):card(p.title,'This opener is disabled.')),flags:v2} as any).catch(()=>{});
+}
+function int(s:string,min:number,max:number){const n=Number(s);if(!/^\d+$/.test(s)||!Number.isInteger(n)||n<min||n>max)err('Expected an integer between '+min+' and '+max+'.');return n;}
+async function forms(i:any,c:Ctx,action:string,id?:string){
+ if(action==='open')return openTicket(i,c,id!);
+ managerOnly(c);await defer(i);
+ if(action==='create'){
+ const cat=await category(c.g,val(i,'category'));const staff=await roles(c.g,val(i,'staff'));
+ const p=(await one<Panel>('INSERT INTO panels(guild_id,title,description,category_id,staff_roles,question) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[c.g.id,val(i,'title'),val(i,'desc'),cat,staff,val(i,'question')]))!;
+ return panelMenu(i,p);}
+ if(action==='access'){
+ const manager_roles=await roles(c.g,val(i,'roles'),false);
+ const archive_channel=val(i,'channel')||null,archive_category=val(i,'category')||null;
+ const next={...c,cfg:{...c.cfg,manager_roles,archive_channel,archive_category}};
+ if(archive_channel)await privateArchiveChannel(next,archive_channel);
+ if(archive_category)await category(c.g,archive_category);
+ const tickets=(await query("SELECT * FROM tickets WHERE guild_id=$1 AND status IN ('open','closed')",[c.g.id])).rows as Ticket[];
+ // Apply permission updates before persisting, fail visibly if any channel is inaccessible.
+ for(const t of tickets)await sync(next,t,await getPanel(c.g.id,t.panel_id),false);
+ await patch<Config>('guild_settings','guild_id',c.g.id,{manager_roles,archive_channel,archive_category});return reply(i,'Settings saved','Management and archive permissions updated.');
+ }
+ if(action==='voting'){
+ await patch<Config>('guild_settings','guild_id',c.g.id,{quorum:int(val(i,'quorum'),1,1000),threshold:int(val(i,'threshold'),51,100),vote_hours:int(val(i,'hours'),1,168)});
+ return reply(i,'Voting settings saved','New rounds will use these settings.');
+ }
+ const p=await getPanel(c.g.id,id!);let fields:Record<string,unknown>={};
+ if(action==='publish'){
+ const ch=await textChannel(c.g,val(i,'channel'));
+ if(!p.active)err('Enable the panel first.');
+ const message=await ch.send({...opener(p),flags:v2} as any);
+ const updated=await patch<Panel>('panels','id',p.id,{channel_id:ch.id,message_id:message.id});
+ if(p.channel_id&&p.message_id){const old=await c.g.channels.fetch(p.channel_id).catch(()=>null);if(old?.type===ChannelType.GuildText)await old.messages.edit(p.message_id,{...card(p.title,'This opener has been replaced.'),flags:v2} as any).catch(()=>{});}
+ return panelMenu(i,updated);
+ }
+ if(action==='edit')fields={title:val(i,'title'),description:val(i,'desc'),welcome:val(i,'welcome'),question:val(i,'question')};
+ else if(action==='style'){const hex=val(i,'color').replace(/^#/,'');if(!/^[a-fA-F0-9]{6}$/.test(hex))err('Use a six-digit hex color.');fields={button_label:val(i,'label'),color:parseInt(hex,16)};}
+ else if(action==='rules'){
+ const flag=val(i,'claim').toLowerCase();if(!['yes','no'].includes(flag))err('Require claim must be yes or no.');
+ fields={category_id:await category(c.g,val(i,'category')),staff_roles:await roles(c.g,val(i,'staff')),max_open:int(val(i,'max'),1,10),cooldown:int(val(i,'cooldown'),0,86400),require_claim:flag==='yes'};
+ const affected=(await query("SELECT * FROM tickets WHERE panel_id=$1 AND status='open'",[p.id])).rows as Ticket[];
+ for(const t of affected)await sync(c,t,{...p,...fields} as Panel,false);
+ }else err('Unknown configuration action.');
+ const updated=await patch<Panel>('panels','id',p.id,fields);await updatePublished(c,updated);return panelMenu(i,updated);
+}
+async function openTicket(i:any,c:Ctx,id:string){
+ await defer(i);
+ return serial('open:'+c.g.id+':'+c.member.id,async()=>{
+ const p=await getPanel(c.g.id,id);if(!p.active||!p.message_id)err('This ticket opener is unavailable.');
+ const count=(await one<{count:string}>("SELECT count(*) FROM tickets WHERE panel_id=$1 AND owner_id=$2 AND status IN ('pending','open','closing')",[p.id,c.member.id]))!;
+ if(Number(count.count)>=p.max_open)err('You already reached the open ticket limit.');
+ const last=await one<{created_at:Date}>('SELECT created_at FROM tickets WHERE panel_id=$1 AND owner_id=$2 ORDER BY created_at DESC LIMIT 1',[p.id,c.member.id]);
+ if(last&&Date.now()-last.created_at.getTime()<p.cooldown*1000)err('Please wait for the ticket opening cooldown.');
+ const t=(await one<Ticket>("INSERT INTO tickets(guild_id,panel_id,owner_id,answer) VALUES($1,$2,$3,$4) RETURNING *",[c.g.id,p.id,c.member.id,val(i,'answer')]))!;
+ let ch:TextChannel|undefined;try{
+ ch=await c.g.channels.create({name:channelName(t),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles),topic:'Appeal #'+ticketNumber(t.id)+' | '+t.owner_id});
+ const current={...t,status:'open',channel_id:ch.id};
+ const message=await ch.send({...header(current,p),flags:v2} as any);
+ await patch<Ticket>('tickets','id',t.id,{channel_id:ch.id,header_id:message.id,status:'open'});await audit(t.id,c.member.id,'Opened');
+ return reply(i,'Ticket opened','Your private appeal ticket: <#'+ch.id+'>');
+ }catch(e){if(ch)await ch.delete('Failed ticket initialization').catch(()=>{});await query("UPDATE tickets SET status='failed' WHERE id=$1",[t.id]);throw e;}
+ });
+}
+async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string){
+ openOnly(t);reviewerOnly(c,t,p);
+ const active=await one('SELECT 1 FROM rounds WHERE ticket_id=$1 AND status=\'open\' AND deadline>now()',[t.id]);
+ if(active)err('End the active voting round before closing.');
+ const ch=await getChannel(c.g,t);
+ // Freeze participant and reviewer access before collecting the archive.
+ const closing={...t,status:'closing',locked:true};
+ try{
+ await sync(c,closing,p,false);
+ await patch<Ticket>('tickets','id',t.id,{status:'closing'});
+ const body=await collectTranscript(t,ch,reason);
+ const closed={...t,status:'closed',locked:true,close_reason:reason,closed_at:new Date()};
+ if(c.cfg.archive_category)await ch.setParent(c.cfg.archive_category,{lockPermissions:false});
+ await sync(c,closed,p);
+ await patch<Ticket>('tickets','id',t.id,{status:'closed',locked:true,close_reason:reason,closed_at:closed.closed_at});
+ await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
+ await audit(t.id,c.member.id,'Closed',reason);
+ if(c.cfg.archive_channel){try{const ar=await privateArchiveChannel(c,c.cfg.archive_channel);await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Closed by <@'+c.member.id+'>. Management records are available through /export.'),[{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'.txt'}]),flags:v2} as any);}catch{await audit(t.id,c.member.id,'Archive channel upload failed','TXT retained in database and volume.');}}
+ await client.users.send(t.owner_id,{...card('Appeal #'+ticketNumber(t.id)+' closed',escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
+ return reply(i,'Ticket closed','The ticket is now hidden from participants and reviewers. TXT archive saved; management can retrieve it with /export.');
+ }catch(e){const current=await ticketById(c.g.id,t.id);if(current?.status==='closing'||current?.status==='open'){await ch.setParent(p.category_id,{lockPermissions:false}).catch(()=>{});await sync(c,t,p).catch(()=>{});await patch<Ticket>('tickets','id',t.id,{status:'open'}).catch(()=>{});}throw e;}
+}
+async function reopenCase(i:any,c:Ctx,t:Ticket,p:Panel){
+ managerOnly(c);if(!['closed','deleted'].includes(t.status))err('Only closed or deleted tickets can be reopened.');
+ const next={...t,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null};
+ let ch=t.channel_id?await c.g.channels.fetch(t.channel_id).catch(()=>null):null;
+ if(ch?.type!==ChannelType.GuildText){
+  const created=await c.g.channels.create({name:channelName(next),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),next,p,c.cfg.manager_roles),topic:'Reopened appeal #'+ticketNumber(t.id)});
+  try{const msg=await created.send({...header(next,p),flags:v2} as any);await patch<Ticket>('tickets','id',t.id,{channel_id:created.id,header_id:msg.id,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null});ch=created;}catch(e){await created.delete().catch(()=>{});throw e;}
+ }else{
+ await ch.setParent(p.category_id,{lockPermissions:false});await sync(c,next,p);
+ await patch<Ticket>('tickets','id',t.id,{status:'open',locked:false,waiting:false,closed_at:null,close_reason:null});
+ }
+ await audit(t.id,c.member.id,'Reopened');
+ return reply(i,'Ticket reopened','Case #'+ticketNumber(t.id)+' is open in <#'+ch.id+'>. Earlier archives remain saved.');
+}
+async function currentRound(t:Ticket){
+ return one<{id:string;status:string;deadline:Date;quorum:number;threshold:number}>('SELECT * FROM rounds WHERE ticket_id=$1 ORDER BY id DESC LIMIT 1',[t.id]);
+}
+async function voteResults(i:any,c:Ctx,t:Ticket){
+ const r=await currentRound(t);if(!r)err('No vote has been started.');
+ const votes=(await query('SELECT actor,choice,reason,at FROM votes WHERE round_id=$1 ORDER BY at',[r!.id])).rows as {actor:string;choice:string;reason:string;at:Date}[];
+ const result=tally(votes,r!.quorum,r!.threshold);
+ const status=r!.status==='open'&&r!.deadline.getTime()>Date.now()?'Open':'Ended';
+ const body=['**Status:** '+status,'**Deadline:** <t:'+Math.floor(r!.deadline.getTime()/1000)+':R>','**Participation:** '+result.total+' / '+r!.quorum+' minimum','**Required decisive majority:** '+r!.threshold+'%',...choices.map(k=>'**'+label(k)+':** '+result.counts[k]),'**Recommendation:** '+(status==='Open'?'Pending voting deadline':result.recommendation?label(result.recommendation):'No qualifying majority')].join('\n');
+ const files=c.manager?[{attachment:Buffer.from(votes.map(v=>v.actor+' | '+label(v.choice)+' | '+v.at.toISOString()+'\n'+v.reason).join('\n\n')||'No votes'),name:'appeal-'+ticketNumber(t.id)+'-voters.txt'}]:[];
+ return reply(i,'Official vote #'+ticketNumber(t.id),body+(c.manager?'\n**Voters:** '+(votes.slice(0,35).map(v=>'<@'+v.actor+'> — '+label(v.choice)).join(', ')||'None')+'\nFull identities and reasons are attached privately.':'\nIndividual identities are restricted to management.'),[],files);
+}
+async function manageTicket(i:any,c:Ctx,t:Ticket,p:Panel){
+ reviewerOnly(c,t,p);
+ return reply(i,'Manage appeal #'+ticketNumber(t.id),'Ticket actions. Access-changing actions require management or an authorized reviewer.',[
+ row(button('ticket:claim:'+t.id,t.claimed_by?'Unclaim':'Claim'),button('ticket:lock:'+t.id,t.locked?'Unlock':'Lock'),button('ticket:add:'+t.id,'Add Member'),button('ticket:remove:'+t.id,'Remove Member')),
+ row(button('ticket:respond:'+t.id,'Respond'),button('ticket:rename:'+t.id,'Rename'),button('ticket:close:'+t.id,'Close',ButtonStyle.Danger)),
+ row(button('ticket:vote-start:'+t.id,'Start Vote'),button('ticket:vote-results:'+t.id,'Vote Results'),button('ticket:export:'+t.id,'Export',ButtonStyle.Secondary,!c.manager)),
+ row(button('ticket:reopen:'+t.id,'Reopen',ButtonStyle.Secondary,!c.manager),button('ticket:delete:'+t.id,'Delete',ButtonStyle.Danger,!c.manager))]);
+}
+async function ticketButton(i:any,c:Ctx,action:string,id:string){
+ const {t,p}=await resolveTicket(i,c,id);reviewerOnly(c,t,p);
+ if(action==='manage')return manageTicket(i,c,t,p);
+ if(['add','remove','respond','rename','close','delete'].includes(action)){
+ if(action==='delete')managerOnly(c);
+ const f=action==='close'?{id:'value',label:'Closing reason',long:true,max:1000}:action==='delete'?{id:'value',label:'Type DELETE to confirm',max:6}:action==='respond'?{id:'value',label:'Response',long:true,max:3500}:action==='rename'?{id:'value',label:'New name',max:65}:{id:'value',label:'Discord user ID',max:25};
+ return modal(i,'ticketform:'+action+':'+id,'Appeal '+action,[f]);
+ }
+ await defer(i);return ticketCommand(i,c,t,p,action==='claim'&&t.claimed_by?'unclaim':action==='lock'&&t.locked?'unlock':action);
+}
+async function addRemove(c:Ctx,t:Ticket,p:Panel,id:string,add:boolean){
+ openOnly(t);if(id===t.owner_id||id===botId())err('Cannot change access for the appellant or bot.');
+ const m=await c.g.members.fetch(id).catch(()=>null);if(add&&!m)err('That user is not in this server.');
+ if(!add&&m&&(m.permissions.has(P.Administrator)||[...p.staff_roles,...c.cfg.manager_roles].some(r=>m.roles.cache.has(r))))err('This member has role-based access. Remove their staff/management role to revoke that access.');
+ if(add&&t.participants.includes(id))err('Member already has access.');
+ if(!add&&!t.participants.includes(id))err('Member is not an explicitly added participant.');
+ const participants=add?[...t.participants,id]:t.participants.filter(x=>x!==id);
+ if(participants.length>50)err('Ticket participant limit reached.');
+ await setTicket(c,t,p,{participants},add?'Added member':'Removed member',id);
+}
+async function exportCase(i:any,c:Ctx,t:Ticket){
+ managerOnly(c);
+ const body=await latestTranscript(t.id);if(!body)err('Close the ticket first to create its archive.');
+ const snapshots=(await query('SELECT body,created_at FROM transcripts WHERE ticket_id=$1 ORDER BY id',[t.id])).rows;
+ const complete=snapshots.map((x,n)=>'===== ARCHIVE '+(n+1)+' · '+x.created_at.toISOString()+' =====\n'+x.body).join('\n\n');
+ const files=[{attachment:Buffer.from(complete),name:'appeal-'+ticketNumber(t.id)+'.txt'},{attachment:Buffer.from(await managementRecord(t)),name:'appeal-'+ticketNumber(t.id)+'-management.txt'}];
+ return reply(i,'Private archive','TXT transcript and separate confidential management record.',[],files);
+}
+async function deleteCase(i:any,c:Ctx,t:Ticket){
+ managerOnly(c);if(t.status!=='closed')err('Close and archive the ticket before deleting its channel.');
+ if(!await latestTranscript(t.id))err('No saved transcript; deletion refused.');
+ const ch=await getChannel(c.g,t).catch(()=>null);
+ if(ch)await ch.delete('Archived appeal #'+ticketNumber(t.id));
+ await patch<Ticket>('tickets','id',t.id,{status:'deleted',channel_id:null,header_id:null});await audit(t.id,c.member.id,'Deleted channel','Archived data retained');
+ return reply(i,'Channel deleted','All saved case records, votes and transcripts were retained.');
+}
+async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:string){
+ reviewerOnly(c,t,p);
+ if(['reopen','export','delete','vote-end','verdict'].includes(cmd))managerOnly(c);
+ if(cmd==='reopen')return reopenCase(i,c,t,p);
+ if(cmd==='export')return exportCase(i,c,t);
+ if(cmd==='delete'){if(value===undefined)return modal(i,'ticketform:delete:'+t.id,'Confirm ticket deletion',[{id:'value',label:'Type DELETE to confirm',max:6}]);if(value!=='DELETE')err('Deletion cancelled: confirmation did not match.');return deleteCase(i,c,t);}
+ if(cmd==='ticket-info')return reply(i,'Appeal #'+ticketNumber(t.id),'**Appellant:** <@'+t.owner_id+'>\n**Status:** '+t.status+'\n**Claimed by:** '+(t.claimed_by?'<@'+t.claimed_by+'>':'Unclaimed')+'\n**Priority:** '+t.priority+'\n**Additional members:** '+(t.participants.map(x=>'<@'+x+'>').join(', ')||'None')+'\n**Verdict:** '+(t.verdict?label(t.verdict):'Pending'));
+ if(cmd==='vote-results')return voteResults(i,c,t);
+ if(cmd==='opinions'){
+  const opinions=(await query('SELECT body,actor FROM opinions WHERE ticket_id=$1 AND NOT EXISTS(SELECT 1 FROM recusals WHERE recusals.ticket_id=opinions.ticket_id AND recusals.actor=opinions.actor) ORDER BY at',[t.id])).rows;
+  const text=opinions.map((o,n)=>(c.manager?o.actor:'Reviewer '+(n+1))+': '+o.body).join('\n\n')||'No opinions submitted.';
+  return reply(i,'Reviewer opinions',text.length>3500?'Opinions are attached as a private TXT file.':text,[],text.length>3500?[{attachment:Buffer.from(text),name:'opinions.txt'}]:[]);
+ }
+ openOnly(t);
+ switch(cmd){
+ case 'claim':
+ if(t.claimed_by)err('Already claimed. Use /unclaim or /transfer.');
+ await setTicket(c,t,p,{claimed_by:c.member.id},'Claimed');break;
+ case 'unclaim':
+ if(!t.claimed_by)err('No one has claimed this ticket.');
+ if(t.claimed_by!==c.member.id&&!c.manager)err('Only the assigned reviewer or management can release this claim.');
+ await setTicket(c,t,p,{claimed_by:null},'Unclaimed');break;
+ case 'transfer':{
+ if(t.claimed_by!==c.member.id&&!c.manager)err('Only the assigned reviewer or management can transfer the ticket.');
+ const m=await c.g.members.fetch(i.options.getUser('member',true).id);
+ const otherManager=m.permissions.has(P.Administrator)||c.cfg.manager_roles.some(r=>m.roles.cache.has(r));
+ if(!canReview(otherManager,[...m.roles.cache.keys()],p.staff_roles,m.id,t.owner_id))err('Select an authorized reviewer.');
+ await setTicket(c,t,p,{claimed_by:m.id},'Transferred',m.id);break;}
+ case 'add':case 'remove':{
+ const id=value?parseIds(value)[0]:i.options.getUser('member',true).id;if(!id)err('User ID required.');await addRemove(c,t,p,id,cmd==='add');break;}
+ case 'lock':case 'unlock':
+ await setTicket(c,t,p,{locked:cmd==='lock'},cmd==='lock'?'Locked':'Unlocked');break;
+ case 'respond':{
+ if(p.require_claim&&t.claimed_by!==c.member.id&&!c.manager)err('Claim the ticket before responding.');
+ const message=value??s(i,'message')!;
+ await (await getChannel(c.g,t)).send({...card('Response from '+escapeText(c.member.displayName),escapeText(message)),flags:v2} as any);
+ await setTicket(c,t,p,{waiting:true},'Responded',message);break;}
+ case 'rename':await setTicket(c,t,p,{custom_name:value??s(i,'name')},'Renamed',value??s(i,'name')!);break;
+ case 'priority':await setTicket(c,t,p,{priority:s(i,'level')},'Priority',s(i,'level')!);break;
+ case 'escalate':await setTicket(c,t,p,{escalated:true},'Escalated',s(i,'reason')!);break;
+ case 'move':{
+ const cat=await category(c.g,i.options.getChannel('category',true).id);
+ await (await getChannel(c.g,t)).setParent(cat,{lockPermissions:false});await sync(c,t,p,false);await audit(t.id,c.member.id,'Moved',cat);break;}
+ case 'note':await query('INSERT INTO notes(ticket_id,actor,body) VALUES($1,$2,$3)',[t.id,c.member.id,s(i,'message')]);await audit(t.id,c.member.id,'Added confidential note');break;
+ case 'opinion':
+ if(await one('SELECT 1 FROM recusals WHERE ticket_id=$1 AND actor=$2',[t.id,c.member.id]))err('You recused yourself from this case.');
+ await query('INSERT INTO opinions(ticket_id,actor,body) VALUES($1,$2,$3) ON CONFLICT(ticket_id,actor) DO UPDATE SET body=EXCLUDED.body,at=now()',[t.id,c.member.id,s(i,'message')]);await audit(t.id,c.member.id,'Submitted opinion',s(i,'message')!);break;
+ case 'vote-start':{
+ if(!c.manager&&t.claimed_by!==c.member.id)err('The assigned reviewer or management must start the vote.');
+ const prev=await currentRound(t);if(prev?.status==='open'&&prev.deadline.getTime()>Date.now())err('A vote is already open.');
+ await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
+ await query("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold) VALUES($1,$2,now()+($3::int * interval '1 hour'),$4,$5)",[t.id,c.member.id,c.cfg.vote_hours,c.cfg.quorum,c.cfg.threshold]);await audit(t.id,c.member.id,'Started voting');
+ return voteResults(i,c,t);}
+ case 'vote':{
+ const r=await currentRound(t);if(!r||r.status!=='open'||r.deadline.getTime()<=Date.now())err('Voting is not open.');
+ if(await one('SELECT 1 FROM recusals WHERE ticket_id=$1 AND actor=$2',[t.id,c.member.id]))err('You recused yourself from this case.');
+ const choice=s(i,'choice')!,reason=s(i,'reason')!;
+ const old=await one<{choice:string;reason:string}>('SELECT choice,reason FROM votes WHERE round_id=$1 AND actor=$2',[r!.id,c.member.id]);
+ await query('INSERT INTO votes(round_id,actor,choice,reason) VALUES($1,$2,$3,$4) ON CONFLICT(round_id,actor) DO UPDATE SET choice=EXCLUDED.choice,reason=EXCLUDED.reason,at=now()',[r!.id,c.member.id,choice,reason]);
+ await audit(t.id,c.member.id,old?'Vote changed':'Vote cast',JSON.stringify({round:r!.id,previous:old??null,choice,reason}));
+ return reply(i,'Vote recorded','Your vote and reasoning are confidential to management.');}
+ case 'vote-end':{
+ const r=await currentRound(t);if(!r||r.status!=='open')err('No open round.');
+ await query("UPDATE rounds SET status='ended',ended_at=now() WHERE id=$1",[r!.id]);await audit(t.id,c.member.id,'Ended voting');return voteResults(i,c,t);}
+ case 'recuse':{
+ await query('INSERT INTO recusals(ticket_id,actor,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[t.id,c.member.id,s(i,'reason')]);
+ const r=await currentRound(t);if(r?.status==='open'&&r.deadline.getTime()>Date.now())await query('DELETE FROM votes WHERE round_id=$1 AND actor=$2',[r.id,c.member.id]);
+ await audit(t.id,c.member.id,'Recused',s(i,'reason')!);break;}
+ case 'verdict':{
+ const r=await currentRound(t);if(r?.status==='open'&&r.deadline.getTime()>Date.now())err('End voting before issuing a verdict.');
+ const choice=s(i,'choice')!,reason=s(i,'reason')!;
+ const previous=t.verdict;
+ let recommendation=null;
+ if(r){const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows;recommendation=tally(votes,r.quorum,r.threshold).recommendation;}
+ await setTicket(c,t,p,{verdict:choice,verdict_reason:reason},'Verdict',JSON.stringify({choice,reason,previous,recommendation,override:recommendation!==choice}));
+ const message={...card('Appeal verdict — '+label(choice),escapeText(reason),[],choice==='deny'?0xb34444:0x30975b),flags:v2};
+ await (await getChannel(c.g,t)).send(message as any);
+ await client.users.send(t.owner_id,message as any).catch(()=>{});break;}
+ case 'close':return closeCase(i,c,t,p,value??s(i,'reason')!);
+ default:err('Unknown action.');
+ }
+ return reply(i,'Action completed','Case #'+ticketNumber(t.id)+' — '+cmd+' saved.');
+}
+async function history(i:any,c:Ctx){
+ managerOnly(c);
+ const id=s(i,'case'),member=i.options.getUser('member');
+ if(!id&&!member)err('Provide a case ID or member.');
+ const results=(await query('SELECT * FROM tickets WHERE guild_id=$1 AND ($2::bigint IS NULL OR id=$2::bigint) AND ($3::text IS NULL OR owner_id=$3) ORDER BY id DESC LIMIT 25',[c.g.id,id?idOnly(id):null,member?.id??null])).rows as Ticket[];
+ const body=results.map(t=>'**#'+ticketNumber(t.id)+'** — '+t.status+' | <@'+t.owner_id+'> | '+(t.verdict?label(t.verdict):'No verdict')+' | <t:'+Math.floor(t.created_at.getTime()/1000)+':d>').join('\n')||'No cases found.';
+ return reply(i,'Case history',body+'\n\nUse /export case:<ID> for saved transcripts.');
+}
+client.on('interactionCreate',async(i:any)=>{
+ if(!i.isChatInputCommand()&&!i.isButton()&&!i.isStringSelectMenu()&&!i.isModalSubmit())return;
+ try{
+  // Modal-opening interactions cannot be deferred. All other slow work is acknowledged early.
+  if(i.isChatInputCommand()&&i.commandName!=='delete'||i.isModalSubmit())await defer(i);
+  if(i.isButton()&&i.customId.startsWith('open:')){
+   const c=await context(i);const p=await getPanel(c.g.id,i.customId.split(':')[1]);
+   if(!p.active||p.message_id!==i.message.id||p.channel_id!==i.channelId)err('This panel is not currently published.');
+   return await modal(i,'form:open:'+p.id,'Open appeal',[{id:'answer',label:p.question.slice(0,45),long:true,max:2000}]);
+  }
+  const c=await context(i);
+  if(i.isButton()||i.isStringSelectMenu()){
+   const [ns,action,id]=i.customId.split(':');
+   if(ns==='manager')return await managerAction(i,c,action);
+   if(ns==='panel')return await panelAction(i,c,action,id);
+   if(ns==='ticket')return await serial('ticket:'+id,()=>ticketButton(i,c,action,id));
+   err('Unrecognized control.');
+  }
+  if(i.isModalSubmit()){
+   const [ns,action,id]=i.customId.split(':');
+   if(ns==='form')return await serial('config:'+c.g.id,()=>forms(i,c,action,id));
+   if(ns==='ticketform')return await serial('ticket:'+id,async()=>{const {t,p}=await resolveTicket(i,c,id);return ticketCommand(i,c,t,p,action,val(i,'value'));});
+   err('Unrecognized form.');
+  }
+  const cmd=i.commandName;
+  if(cmd==='ticket-manager')return await managerMenu(i,c);
+  if(cmd==='ticket-history')return await history(i,c);
+  if(cmd==='archive-attachment'){
+   managerOnly(c);const t=await ticketById(c.g.id,idOnly(s(i,'case')!));if(!t)err('Case not found.');
+   const file=await archivedAttachment(t!.id,s(i,'attachment')!);return await reply(i,'Private attachment','Archived attachment.',[],[file]);
+  }
+  const caseId=['export','reopen','delete'].includes(cmd)?s(i,'case')??undefined:undefined;
+  const found=await resolveTicket(i,c,caseId);
+  return await serial('ticket:'+found.t.id,async()=>{
+   const fresh=await resolveTicket(i,c,found.t.id);
+   return ticketCommand(i,c,fresh.t,fresh.p,cmd);
+  });
+ }catch(e){
+  const message=e instanceof Error?e.message:'Unexpected error';
+  // Discord and SQL errors can expose implementation details; only expected user-facing errors are shown.
+  const safe=e instanceof Error && !('code' in e) && !/SELECT|INSERT|UPDATE|DELETE FROM|ECONN|ENOSPC|fetch failed/i.test(message)?message:'The operation failed. Please check the bot permissions and Railway logs.';
+  console.error('Interaction failed',i.commandName??i.customId,e instanceof Error?e.name:'Error',('code' in Object(e))?(e as any).code:'');
+  try{await reply(i,'Action unavailable',escapeText(safe));}catch{console.error('Unable to deliver interaction response');}
+ }
+});
+client.on('messageCreate',async m=>{
+ if(!m.guildId||m.author.bot)return;
+ try{
+ const t=await one<Ticket>("SELECT * FROM tickets WHERE guild_id=$1 AND channel_id=$2 AND owner_id=$3 AND status='open' AND waiting=true",[m.guildId,m.channelId,m.author.id]);
+ if(!t)return;
+ await serial('ticket:'+t.id,async()=>{const latest=await ticketById(m.guildId!,t.id);if(!latest||!latest.waiting||latest.status!=='open')return;
+ const updated=await patch<Ticket>('tickets','id',t.id,{waiting:false});
+ const p=await getPanel(m.guildId!,t.panel_id);const ch=await getChannel(m.guild!,updated);
+ await ch.setName(channelName(updated)).catch(()=>{});if(updated.header_id)await ch.messages.edit(updated.header_id,{...header(updated,p),flags:v2} as any).catch(()=>{});
+ });
+ }catch{console.warn('Failed to update ticket response state');}
+});
+client.once('clientReady',async()=>{
+ try{await register();console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');}
+ catch(e){console.error('Command registration failed',e);process.exit(1);}
+});
+client.on('error',e=>console.error('Discord client error',e.name));
+async function start(){
+ await init();
+ // Recover interrupted close attempts: leave locked/hidden channels for management to reopen.
+ await query("UPDATE tickets SET status='closed',locked=true,close_reason=COALESCE(close_reason,'Interrupted close; review archive before deleting'),closed_at=now() WHERE status='closing'");
+ await client.login(token);
+}
+start().catch(e=>{console.error('Startup failed',e instanceof Error?e.name:'Error');process.exit(1);});
+for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{client.destroy();pool.end().finally(()=>process.exit(0));});
