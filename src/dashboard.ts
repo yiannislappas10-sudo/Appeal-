@@ -43,6 +43,10 @@ const publicError=(e:unknown)=>e instanceof HttpError?e.message:e instanceof Err
 export function startDashboard<C extends Ctx>(client:Client,handlers:DashboardContext<C>){
  const origin=(process.env.DASHBOARD_URL||('https://'+process.env.RAILWAY_PUBLIC_DOMAIN)).replace(/\/$/,'');
  const callback=origin+'/auth/callback';
+ const sloth='https://sloth-website-production.up.railway.app';
+ const bridgeSecret=process.env.CONTROL_PANEL_BRIDGE_SECRET;
+ const transfers=new Map<string,{state:string;userId:string;expires:number}>();
+
  const secret=()=>process.env.DISCORD_CLIENT_SECRET;
  const authReady=()=>!!secret()&&!!client.user?.id&&/^https:\/\//.test(origin)&&!origin.endsWith('undefined');
  const server=createServer(async(req,res)=>{
@@ -54,6 +58,22 @@ export function startDashboard<C extends Ctx>(client:Client,handlers:DashboardCo
    if(method==='GET'&&staticFiles[path]){const [file,mime]=staticFiles[path];const data=await readFile(fileURLToPath(new URL('../web/'+file,import.meta.url)));res.writeHead(200,{'Content-Type':mime});return res.end(data);}
    if(method==='GET'&&path.startsWith('/panel-image/')){const img=await loadPanelImage(path.slice(13));if(!img)return httpError(404,'Image not found.');res.writeHead(200,{'Content-Type':img.mime,'Cache-Control':'public, max-age=86400'});return res.end(img.data);}
    if(method==='GET'&&path==='/health')return json(res,{ok:client.isReady(),bot:client.isReady()?'online':'connecting',oauth:authReady()},client.isReady()?200:503);
+   if(method==='GET'&&path==='/auth/sloth'){
+    const state=url.searchParams.get('state');
+    if(!bridgeSecret||!safeToken(state))return httpError(400,'Invalid switch request.');
+    const s=await session(req);if(!s)return redirect(res,'/');
+    for(const [k,v] of transfers)if(v.expires<=Date.now())transfers.delete(k);
+    if(transfers.size>=1000)return httpError(429,'Try again shortly.');
+    const code=random();transfers.set(code,{state,userId:s.user_id,expires:Date.now()+60000});
+    return redirect(res,sloth+'/auth/bridge?'+new URLSearchParams({state,code}));
+   }
+   if(method==='POST'&&path==='/auth/sloth/redeem'){
+    const header=req.headers.authorization;
+    if(!bridgeSecret||typeof header!=='string'||!equal(hash(header),hash('Bearer '+bridgeSecret)))return httpError(403,'Invalid bridge credentials.');
+    const b=await readBody(req,2048);if(!safeToken(b.code)||!safeToken(b.state))return httpError(400,'Invalid switch request.');
+    const v=transfers.get(b.code);if(!v||v.expires<=Date.now()||!equal(v.state,b.state))return httpError(403,'Expired switch request.');
+    transfers.delete(b.code);return json(res,{userId:v.userId});
+   }
    if(method==='GET'&&path==='/auth/login'){
     if(!authReady())return redirect(res,'/?auth=setup');
     const state=random();const u=new URL('https://discord.com/oauth2/authorize');
