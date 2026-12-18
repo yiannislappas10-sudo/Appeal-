@@ -55,3 +55,17 @@ test('owner outranks delegated co-owner; delegation is scoped to the current gui
  assert.equal(canOverrideVerdict(owner,owner,deputy),true);
  assert.equal(canOverrideVerdict(deputy,owner,null),true);
 });
+test('primary owner is scoped to an existing selected server and overrides lower tiers',async()=>{
+ const {ownerGuild,managementTier,canOverrideVerdict,canManageCase}=await import('../src/dashboard-rules.js');
+ const owner='1441030741998702592',other='333333333333333333';
+ assert.equal(ownerGuild([{id:'first',ownerId:other}],owner),'first');
+ assert.equal(ownerGuild([{id:'first',ownerId:other},{id:'second',ownerId:other}],owner),undefined);
+ assert.equal(ownerGuild([{id:'first',ownerId:owner},{id:'second',ownerId:other}],owner),'first');
+ assert.equal(ownerGuild([{id:'first',ownerId:owner}],owner,'second'),undefined);
+ assert.equal(managementTier(owner,other,false,[],{...cfg,primary_owner_id:owner}),'owner');
+ assert.equal(managementTier(owner,other,false,[],cfg),'reviewer');
+ assert.equal(canOverrideVerdict(other,other,owner,owner),false);
+ assert.equal(canOverrideVerdict(owner,other,other,owner),true);
+ assert.equal(canManageCase('owner',false,owner,owner),true);
+ assert.equal(canManageCase('co-owner',true,owner,owner),false);
+});

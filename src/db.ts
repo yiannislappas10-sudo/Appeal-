@@ -2,7 +2,7 @@ import type {Builder} from './panel-builder.js';
 import pg from 'pg';
 const {Pool}=pg;
 export const pool = new Pool({connectionString: process.env.DATABASE_URL, max:5});
-export type Config={guild_id:string; manager_roles:string[]; co_owner_id?:string|null; archive_channel:string|null; archive_category:string|null; quorum:number; threshold:number; vote_hours:number; message_templates?:Record<string,string>; command_roles?:Record<string,string[]>;};
+export type Config={guild_id:string; manager_roles:string[]; co_owner_id?:string|null; primary_owner_id?:string|null; archive_channel:string|null; archive_category:string|null; quorum:number; threshold:number; vote_hours:number; message_templates?:Record<string,string>; command_roles?:Record<string,string[]>;};
 export type Panel={id:string; guild_id:string; title:string; description:string; button_label:string; color:number; welcome:string; question:string; category_id:string; staff_roles:string[]; max_open:number; cooldown:number; require_claim:boolean; channel_id:string|null; message_id:string|null; active:boolean; image_url?:string|null; channel_prefix?:string; builder?:Builder|null;};
 export type Ticket={id:string; guild_id:string; panel_id:string; owner_id:string; channel_id:string|null; header_id:string|null; status:string; claimed_by:string|null; participants:string[]; locked:boolean; waiting:boolean; escalated:boolean; priority:string; custom_name:string|null; answer:string; route_label?:string|null; route_category?:string|null; close_reason:string|null; verdict:string|null; verdict_by?:string|null; verdict_reason:string|null; created_at:Date; closed_at:Date|null;};
 export const query=(sql:string,params:unknown[]=[])=>pool.query(sql,params);
@@ -22,6 +22,7 @@ export async function init(){
  CREATE TABLE IF NOT EXISTS recusals (ticket_id bigint NOT NULL REFERENCES tickets(id), actor text NOT NULL, reason text NOT NULL, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(ticket_id,actor));
  CREATE TABLE IF NOT EXISTS transcripts (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,ticket_id bigint NOT NULL REFERENCES tickets(id), body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
  ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS co_owner_id text;
+ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS primary_owner_id text;
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS verdict_by text;
  ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS message_templates jsonb NOT NULL DEFAULT '{}';
  ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS command_roles jsonb NOT NULL DEFAULT '{}';

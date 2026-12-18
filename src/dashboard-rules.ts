@@ -37,11 +37,23 @@ export function validateSettings(v:any){
 }
 
 export function managementTier(userId:string,ownerId:string,administrator:boolean,roles:string[],cfg:Config){
- if(userId===ownerId)return 'owner';
+ if(userId===ownerId||userId===cfg.primary_owner_id)return 'owner';
  if(userId===cfg.co_owner_id)return 'co-owner';
  if(administrator||cfg.manager_roles.some(r=>roles.includes(r)))return 'manager';
  return 'reviewer';
 }
-export function canOverrideVerdict(actor:string,ownerId:string,previousActor:string|null|undefined){
- return actor===ownerId||previousActor!==ownerId;
+export function canOverrideVerdict(actor:string,ownerId:string,previousActor:string|null|undefined,primaryOwnerId?:string|null){
+ if(primaryOwnerId&&previousActor===primaryOwnerId)return actor===primaryOwnerId;
+ return actor===primaryOwnerId||actor===ownerId||previousActor!==ownerId;
+}
+
+export function ownerGuild(guilds:{id:string;ownerId:string}[],userId:string,configuredGuild?:string){
+ if(configuredGuild)return guilds.find(g=>g.id===configuredGuild)?.id;
+ const owned=guilds.filter(g=>g.ownerId===userId);
+ if(owned.length===1)return owned[0].id;
+ if(guilds.length===1)return guilds[0].id;
+ return undefined;
+}
+export function canManageCase(tier:string,authorizedReviewer:boolean,actor:string,appellant:string){
+ return tier==='owner'||(actor!==appellant&&authorizedReviewer);
 }

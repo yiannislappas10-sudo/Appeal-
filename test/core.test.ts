@@ -35,3 +35,7 @@ test('delegated co-owner receives member-level ticket access except in their own
  const own=overwrites('guild','bot',{...t,owner_id:deputy,status:'closed'},p,['manager'],deputy).find(x=>x.id===deputy);assert.ok(own.deny.includes(P.ViewChannel));
  assert.equal(overwrites('guild','bot',t,p,['manager'],null).find(x=>x.id===deputy),undefined);
 });
+test('configured primary owner has explicit access to all case channels, including own test case',()=>{
+ const o=overwrites('guild','bot',{...t,status:'closed',owner_id:'primary'},p,['manager'],null,'primary').find(x=>x.id==='primary');
+ assert.equal(o.type,1);assert.ok(o.allow.includes(P.ViewChannel));
+});

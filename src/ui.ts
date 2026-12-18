@@ -30,7 +30,7 @@ export const header=(t:Ticket,p:Panel)=>{
 export const basicView=[P.ViewChannel,P.ReadMessageHistory];
 export const canTalk=[...basicView,P.SendMessages,P.AttachFiles,P.EmbedLinks,P.AddReactions];
 export const denyTalk=[P.SendMessages,P.SendMessagesInThreads,P.CreatePublicThreads,P.CreatePrivateThreads,P.AddReactions];
-export function overwrites(guildId:string,botId:string,t:Ticket,p:Panel,managerRoles:string[],coOwnerId?:string|null){
+export function overwrites(guildId:string,botId:string,t:Ticket,p:Panel,managerRoles:string[],coOwnerId?:string|null,primaryOwnerId?:string|null){
  const map=new Map<string,any>();
  map.set(guildId,{id:guildId,type:0,deny:[P.ViewChannel]});
  const managers=managerRoles.filter(x=>x!==guildId);
@@ -41,6 +41,7 @@ export function overwrites(guildId:string,botId:string,t:Ticket,p:Panel,managerR
  for(const id of managers)map.set(id,{id,type:0,allow:canTalk});
  if(t.status==='closed'||t.status==='deleted'||t.status==='closing')for(const id of [t.owner_id,...t.participants])map.set(id,{id,type:1,deny:[P.ViewChannel]});
  if(coOwnerId&&coOwnerId!==t.owner_id&&coOwnerId!==botId)map.set(coOwnerId,{id:coOwnerId,type:1,allow:canTalk,deny:[P.CreatePublicThreads,P.CreatePrivateThreads]});
+ if(primaryOwnerId&&primaryOwnerId!==botId)map.set(primaryOwnerId,{id:primaryOwnerId,type:1,allow:canTalk,deny:[P.CreatePublicThreads,P.CreatePrivateThreads]});
  map.set(botId,{id:botId,type:1,allow:[...canTalk,P.ManageChannels,P.ManageMessages,P.ManageRoles]});
  return [...map.values()];
 }
