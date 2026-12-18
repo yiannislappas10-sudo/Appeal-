@@ -16,7 +16,7 @@ function ui(){
 }
 test('permissions have separated editors, preserve every permission and show existing role access',async()=>{
  const run=ui();
- const member=await run('permissionView()');assert.match(member,/Grant member access/);assert.match(member,/Granted members/);assert.doesNotMatch(member,/id="role-choice"/);
+ const member=await run('permTab="member";permissionView()');assert.match(member,/Grant member access/);assert.match(member,/Granted members/);assert.doesNotMatch(member,/id="role-choice"/);
  const role=await run('permTab="role";permissionView()');assert.match(role,/Verifier \(access enabled\)/);assert.match(role,/data-perm-search="role-checks"/);assert.match(role,/Approve verification/);assert.match(role,/Ban members/);assert.match(role,/Manage tasks/);assert.doesNotMatch(role,/id="grant-user"/);
  const override=await run('permTab="override";permissionView()');assert.match(override,/Member-specific permissions/);assert.doesNotMatch(override,/id="role-access"/);
 });

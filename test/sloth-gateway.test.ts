@@ -4,7 +4,7 @@ import {slothRoute,forwardSloth} from '../src/sloth-gateway.js';
 
 test('gateway permits human dashboard actions but never bot/webhook routes',()=>{
  assert.ok(slothRoute('/api/verification/decide','POST'));
- assert.ok(slothRoute('/api/tasks','PATCH'));
+ assert.equal(slothRoute('/api/tasks','PATCH'),false);assert.ok(slothRoute('/api/automod','PUT'));assert.equal(slothRoute('/api/automod/bot','POST'),false);
  for(const path of ['/api/verification/bot','/api/discord-log','/auth/bridge','/api/moderation/..','/api/settings/','/api/__proto__'])assert.equal(slothRoute(path,'POST'),false);
  assert.equal(slothRoute('/api/moderation','GET'),false);
 });

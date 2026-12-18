@@ -1,10 +1,8 @@
 /** Only user-facing Sloth operations are available through this gateway. */
 const methods: Record<string, readonly string[]> = {
  '/api/status':['GET'], '/api/me':['GET'], '/api/guild':['GET'], '/api/logs':['GET'],
- '/api/members':['GET'], '/api/moderation':['POST'], '/api/settings':['GET','PUT'],
- '/api/access':['GET','PUT'], '/api/audit':['POST'], '/api/tasks':['GET','POST','PATCH'],
- '/api/announcements':['GET','POST','PUT','DELETE'], '/api/requests':['GET','POST','PATCH'],
- '/api/directory':['GET'], '/api/activity':['GET'], '/api/verification':['GET'],
+ '/api/members':['GET'], '/api/settings':['GET','PUT'],
+ '/api/access':['GET','PUT'], '/api/audit':['POST'], '/api/automod':['GET','PUT'], '/api/verification':['GET'],
  '/api/verification/config':['PUT'], '/api/verification/decide':['POST'], '/api/verification/publish':['POST'],
 };
 export function slothRoute(path:string,method:string):boolean {
