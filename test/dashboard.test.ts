@@ -1,0 +1,33 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {startDashboard} from '../src/dashboard.js';
+import {validatePanel,validateSettings,checkCommandRole,messageTemplate} from '../src/dashboard-rules.js';
+const role='123456789012345678',cat='223456789012345678';
+const p={title:'Appeal',description:'Describe',button_label:'Open',welcome:'Welcome',question:'Why?',color:0x142744,category_id:cat,staff_roles:[role],max_open:1,cooldown:300,require_claim:false,active:true,channel_prefix:'appeal',image_url:'https://example.org/a.png'};
+const cfg={guild_id:cat,manager_roles:[role],archive_channel:null,archive_category:null,quorum:2,threshold:51,vote_hours:24};
+test('panel editor validates all bounded fields and rejects dangerous image schemes',()=>{
+ assert.equal(validatePanel(p).color,0x142744);assert.throws(()=>validatePanel({...p,image_url:'javascript:alert(1)'}));assert.throws(()=>validatePanel({...p,staff_roles:[]}));assert.throws(()=>validatePanel({...p,channel_prefix:'../open'}));assert.throws(()=>validatePanel({...p,max_open:999}));
+});
+test('settings enforce ranges, allowlisted commands and message fields',()=>{
+ const data=validateSettings({...cfg,message_templates:{opened_title:'Welcome',arbitrary:'bad'},command_roles:{vote:[role],arbitrary:[role]}});assert.deepEqual(data.command_roles,{vote:[role]});assert.deepEqual(data.message_templates,{opened_title:'Welcome'});assert.throws(()=>validateSettings({...cfg,threshold:50}));
+});
+test('command role restrictions never grant non-manager implicit roles',()=>{
+ const config={...cfg,command_roles:{vote:[role]}};assert.equal(checkCommandRole(config,'vote',[],false),false);assert.equal(checkCommandRole(config,'vote',[role],false),true);assert.equal(checkCommandRole(config,'vote',[],true),true);assert.equal(checkCommandRole(config,'respond',[],false),true);
+});
+test('custom message interpolation does not evaluate arbitrary expressions',()=>assert.equal(messageTemplate({...cfg,message_templates:{closed_title:'Case {case} {secret}'}},'closed_title',{case:'0001'}),'Case 0001 {secret}'));
+test('website never exposes case, settings, archive or audit routes without a session',async()=>{
+ process.env.PORT='0';process.env.DASHBOARD_URL='https://appeal.example';delete process.env.DISCORD_CLIENT_SECRET;
+ const fake={isReady:()=>true,user:{id:role}} as any;
+ const server=startDashboard(fake,{} as any);
+ await once(server,'listening');const addr=server.address() as {port:number};const url='http://127.0.0.1:'+addr.port;
+ try{
+  const root=await fetch(url);assert.equal(root.status,200);assert.match(await root.text(),/Appeal Control Panel/);assert.match(root.headers.get('content-security-policy')||'',/frame-ancestors 'none'/);
+  const me=await (await fetch(url+'/api/me')).json();assert.equal(me.authenticated,false);assert.equal(me.oauthReady,false);
+  for(const path of ['/api/guilds','/api/guild/'+cat+'/overview','/api/guild/'+cat+'/case/1','/api/guild/'+cat+'/archive/1','/api/guild/'+cat+'/audit'])assert.equal((await fetch(url+path)).status,401);
+  assert.equal((await fetch(url+'/api/guild/'+cat+'/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
+  const login=await fetch(url+'/auth/login',{redirect:'manual'});assert.equal(login.headers.get('location'),'/?auth=setup');
+  const callback=await fetch(url+'/auth/callback?code=bad&state=bad',{redirect:'manual'});assert.equal(callback.headers.get('location'),'/?auth=failed');
+  assert.equal((await fetch(url+'/health')).status,200);
+ }finally{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));}
+});

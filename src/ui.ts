@@ -9,7 +9,11 @@ export const button=(custom_id:string,label:string,style=ButtonStyle.Secondary,d
 export const row=(...components:any[])=>({type:ComponentType.ActionRow,components});
 export const select=(custom_id:string,placeholder:string,options:{label:string;value:string;description?:string}[])=>row({type:ComponentType.StringSelect,custom_id,placeholder,options});
 export const card=(title:string,body:string,controls:any[]=[],color=0x5865f2)=>({components:[{type:ComponentType.Container,accent_color:color,components:[line('## '+title.slice(0,150)),sep(),line(body.slice(0,3700)),...(controls.length?[sep(),...controls]:[])]}],allowedMentions:{parse:[]}});
-export const opener=(p:Panel)=>card(p.title,p.description,[row(button('open:'+p.id,p.button_label,ButtonStyle.Primary))],p.color);
+export const opener=(p:Panel)=>{
+ const out=card(p.title,p.description,[row(button('open:'+p.id,p.button_label,ButtonStyle.Primary))],p.color);
+ if(p.image_url)out.components[0].components.splice(3,0,{type:ComponentType.MediaGallery,items:[{media:{url:p.image_url}}]} as any);
+ return out;
+};
 export const header=(t:Ticket,p:Panel)=>{
  const closed=t.status!=='open';
  const body=[p.welcome,'','**Opened by:** <@'+t.owner_id+'>','**Assigned reviewer:** '+(t.claimed_by?'<@'+t.claimed_by+'>':'Unclaimed'),'**Status:** '+(closed?t.status:(t.locked?'Locked':t.waiting?'Awaiting response':'Open')),'**Priority:** '+t.priority,(t.escalated?'**Escalated to management**':''),'','**Question:** '+escapeText(p.question),'**Appeal:** '+escapeText(t.answer)].filter(Boolean).join('\n');

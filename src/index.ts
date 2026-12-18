@@ -3,6 +3,8 @@ import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type 
 import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
 import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices} from './core.js';
 import {commands} from './commands.js';
+import {startDashboard,type DashboardContext} from './dashboard.js';
+import {messageTemplate,validatePanel,validateSettings,checkCommandRole} from './dashboard-rules.js';
 import {collectTranscript,latestTranscript,managementRecord,archivedAttachment} from './archive.js';
 
 const token=process.env.DISCORD_TOKEN;
@@ -150,6 +152,7 @@ async function forms(i:any,c:Ctx,action:string,id?:string){
  return panelMenu(i,p);}
  if(action==='access'){
  const manager_roles=await roles(c.g,val(i,'roles'),false);
+ if(JSON.stringify([...manager_roles].sort())!==JSON.stringify([...c.cfg.manager_roles].sort())&&c.member.id!==c.g.ownerId&&!c.member.permissions.has(P.Administrator))err('Only the server owner or administrator can change management roles.');
  const archive_channel=val(i,'channel')||null,archive_category=val(i,'category')||null;
  const next={...c,cfg:{...c.cfg,manager_roles,archive_channel,archive_category}};
  if(archive_channel)await privateArchiveChannel(next,archive_channel);
@@ -190,13 +193,13 @@ async function openTicket(i:any,c:Ctx,id:string){
  if(Number(count.count)>=p.max_open)err('You already reached the open ticket limit.');
  const last=await one<{created_at:Date}>('SELECT created_at FROM tickets WHERE panel_id=$1 AND owner_id=$2 ORDER BY created_at DESC LIMIT 1',[p.id,c.member.id]);
  if(last&&Date.now()-last.created_at.getTime()<p.cooldown*1000)err('Please wait for the ticket opening cooldown.');
- const t=(await one<Ticket>("INSERT INTO tickets(guild_id,panel_id,owner_id,answer) VALUES($1,$2,$3,$4) RETURNING *",[c.g.id,p.id,c.member.id,val(i,'answer')]))!;
+ const t=(await one<Ticket>("INSERT INTO tickets(guild_id,panel_id,owner_id,answer,custom_name) VALUES($1,$2,$3,$4,$5) RETURNING *",[c.g.id,p.id,c.member.id,val(i,'answer'),p.channel_prefix||'appeal']))!;
  let ch:TextChannel|undefined;try{
  ch=await c.g.channels.create({name:channelName(t),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles),topic:'Appeal #'+ticketNumber(t.id)+' | '+t.owner_id});
  const current={...t,status:'open',channel_id:ch.id};
  const message=await ch.send({...header(current,p),flags:v2} as any);
  await patch<Ticket>('tickets','id',t.id,{channel_id:ch.id,header_id:message.id,status:'open'});await audit(t.id,c.member.id,'Opened');
- return reply(i,'Ticket opened','Your private appeal ticket: <#'+ch.id+'>');
+ return reply(i,messageTemplate(c.cfg,'opened_title',{case:ticketNumber(t.id)}),'Your private appeal ticket: <#'+ch.id+'>');
  }catch(e){if(ch)await ch.delete('Failed ticket initialization').catch(()=>{});await query("UPDATE tickets SET status='failed' WHERE id=$1",[t.id]);throw e;}
  });
 }
@@ -218,7 +221,7 @@ async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string){
  await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
  await audit(t.id,c.member.id,'Closed',reason);
  if(c.cfg.archive_channel){try{const ar=await privateArchiveChannel(c,c.cfg.archive_channel);await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Closed by <@'+c.member.id+'>. Management records are available through /export.'),[{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'.txt'}]),flags:v2} as any);}catch{await audit(t.id,c.member.id,'Archive channel upload failed','TXT retained in database and volume.');}}
- await client.users.send(t.owner_id,{...card('Appeal #'+ticketNumber(t.id)+' closed',escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
+ await client.users.send(t.owner_id,{...card(messageTemplate(c.cfg,'closed_title',{case:ticketNumber(t.id)}),escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
  return reply(i,'Ticket closed','The ticket is now hidden from participants and reviewers. TXT archive saved; management can retrieve it with /export.');
  }catch(e){const current=await ticketById(c.g.id,t.id);if(current?.status==='closing'||current?.status==='open'){await ch.setParent(p.category_id,{lockPermissions:false}).catch(()=>{});await sync(c,t,p).catch(()=>{});await patch<Ticket>('tickets','id',t.id,{status:'open'}).catch(()=>{});}throw e;}
 }
@@ -294,6 +297,7 @@ async function deleteCase(i:any,c:Ctx,t:Ticket){
 }
 async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:string){
  reviewerOnly(c,t,p);
+ if(!checkCommandRole(c.cfg,cmd,[...c.member.roles.cache.keys()],c.manager))err('Your role is not allowed to use this action.');
  if(['reopen','export','delete','vote-end','verdict'].includes(cmd))managerOnly(c);
  if(cmd==='reopen')return reopenCase(i,c,t,p);
  if(cmd==='export')return exportCase(i,c,t);
@@ -327,7 +331,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  case 'respond':{
  if(p.require_claim&&t.claimed_by!==c.member.id&&!c.manager)err('Claim the ticket before responding.');
  const message=value??s(i,'message')!;
- await (await getChannel(c.g,t)).send({...card('Response from '+escapeText(c.member.displayName),escapeText(message)),flags:v2} as any);
+ await (await getChannel(c.g,t)).send({...card(messageTemplate(c.cfg,'response_title',{reviewer:escapeText(c.member.displayName),case:ticketNumber(t.id)}),escapeText(message)),flags:v2} as any);
  await setTicket(c,t,p,{waiting:true},'Responded',message);break;}
  case 'rename':await setTicket(c,t,p,{custom_name:value??s(i,'name')},'Renamed',value??s(i,'name')!);break;
  case 'priority':await setTicket(c,t,p,{priority:s(i,'level')},'Priority',s(i,'level')!);break;
@@ -367,7 +371,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  let recommendation=null;
  if(r){const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows;recommendation=tally(votes,r.quorum,r.threshold).recommendation;}
  await setTicket(c,t,p,{verdict:choice,verdict_reason:reason},'Verdict',JSON.stringify({choice,reason,previous,recommendation,override:recommendation!==choice}));
- const message={...card('Appeal verdict — '+label(choice),escapeText(reason),[],choice==='deny'?0xb34444:0x30975b),flags:v2};
+ const message={...card(messageTemplate(c.cfg,'verdict_title',{verdict:label(choice),case:ticketNumber(t.id)}),escapeText(reason),[],choice==='deny'?0xb34444:0x30975b),flags:v2};
  await (await getChannel(c.g,t)).send(message as any);
  await client.users.send(t.owner_id,message as any).catch(()=>{});break;}
  case 'close':return closeCase(i,c,t,p,value??s(i,'reason')!);
@@ -398,13 +402,13 @@ client.on('interactionCreate',async(i:any)=>{
    const [ns,action,id]=i.customId.split(':');
    if(ns==='manager')return await managerAction(i,c,action);
    if(ns==='panel')return await panelAction(i,c,action,id);
-   if(ns==='ticket')return await serial('ticket:'+id,()=>ticketButton(i,c,action,id));
+   if(ns==='ticket')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>ticketButton(i,await context(i),action,id)));
    err('Unrecognized control.');
   }
   if(i.isModalSubmit()){
    const [ns,action,id]=i.customId.split(':');
-   if(ns==='form')return await serial('config:'+c.g.id,()=>forms(i,c,action,id));
-   if(ns==='ticketform')return await serial('ticket:'+id,async()=>{const {t,p}=await resolveTicket(i,c,id);return ticketCommand(i,c,t,p,action,val(i,'value'));});
+   if(ns==='form')return await serial('config:'+c.g.id,async()=>forms(i,await context(i),action,id));
+   if(ns==='ticketform')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i);const {t,p}=await resolveTicket(i,fresh,id);return ticketCommand(i,fresh,t,p,action,val(i,'value'));}));
    err('Unrecognized form.');
   }
   const cmd=i.commandName;
@@ -416,10 +420,10 @@ client.on('interactionCreate',async(i:any)=>{
   }
   const caseId=['export','reopen','delete'].includes(cmd)?s(i,'case')??undefined:undefined;
   const found=await resolveTicket(i,c,caseId);
-  return await serial('ticket:'+found.t.id,async()=>{
-   const fresh=await resolveTicket(i,c,found.t.id);
-   return ticketCommand(i,c,fresh.t,fresh.p,cmd);
-  });
+  return await serial('config:'+c.g.id,()=>serial('ticket:'+found.t.id,async()=>{
+   const current=await context(i);const fresh=await resolveTicket(i,current,found.t.id);
+   return ticketCommand(i,current,fresh.t,fresh.p,cmd);
+  }));
  }catch(e){
   const message=e instanceof Error?e.message:'Unexpected error';
   // Discord and SQL errors can expose implementation details; only expected user-facing errors are shown.
@@ -449,7 +453,123 @@ async function start(){
  await init();
  // Recover interrupted close attempts: leave locked/hidden channels for management to reopen.
  await query("UPDATE tickets SET status='closed',locked=true,close_reason=COALESCE(close_reason,'Interrupted close; review archive before deleting'),closed_at=now() WHERE status='closing'");
+ startDashboard(client,webHandlers);
  await client.login(token);
 }
-start().catch(e=>{console.error('Startup failed',e instanceof Error?e.name:'Error');process.exit(1);});
+
 for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>{client.destroy();pool.end().finally(()=>process.exit(0));});
+
+// Web requests share the same live Discord client and ticket mutation paths.
+async function webContext(guildId:string,userId:string):Promise<Ctx|null>{
+ const g=client.guilds.cache.get(guildId);if(!g)return null;
+ const member=await g.members.fetch({user:userId,force:true}).catch(()=>null);if(!member)return null;
+ const cfg=await config(g.id);
+ const manager=member.id===g.ownerId||member.permissions.has(P.Administrator)||cfg.manager_roles.some(r=>member.roles.cache.has(r));
+ if(!manager){const panels=(await query('SELECT staff_roles FROM panels WHERE guild_id=$1',[guildId])).rows;if(!panels.some(p=>p.staff_roles.some((r:string)=>member.roles.cache.has(r))))return null;}
+ return {g,member,cfg,manager};
+}
+async function guildAudit(c:Ctx,action:string,detail=''){await query('INSERT INTO guild_audit(guild_id,actor,action,detail) VALUES($1,$2,$3,$4)',[c.g.id,c.member.id,action,detail]);}
+const webHandlers:DashboardContext<Ctx>={
+ context:webContext,
+ async overview(c){
+  const pp=(await query('SELECT * FROM panels WHERE guild_id=$1 ORDER BY id DESC',[c.g.id])).rows as Panel[];
+  const panels=pp.filter(p=>c.manager||p.staff_roles.some(r=>c.member.roles.cache.has(r)));
+  const ids=panels.map(p=>p.id);
+  const rows=(await query("SELECT id,panel_id,owner_id,channel_id,status,claimed_by,locked,waiting,escalated,priority,verdict,created_at,closed_at FROM tickets WHERE guild_id=$1 AND owner_id<>$2 AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[]))) ORDER BY id DESC LIMIT 500",[c.g.id,c.member.id,c.manager,ids])).rows;
+  const stats=(await query("SELECT count(*) FILTER(WHERE status='open') AS open,count(*) FILTER(WHERE status IN ('closed','deleted')) AS archived,count(*) FILTER(WHERE verdict='accept') AS accepted,count(*) FILTER(WHERE verdict='deny') AS denied FROM tickets WHERE guild_id=$1 AND owner_id<>$2 AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[])))",[c.g.id,c.member.id,c.manager,ids])).rows[0];
+  const rounds=await query("SELECT r.ticket_id,r.deadline FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE t.guild_id=$1 AND t.owner_id<>$2 AND t.status='open' AND r.status='open' AND r.deadline>now() AND ($3::boolean OR t.panel_id=ANY($4::bigint[]))",[c.g.id,c.member.id,c.manager,ids]);
+  const allRoles=c.manager?await c.g.roles.fetch():null;
+  const channels=c.manager?await c.g.channels.fetch():null;
+  return {guild:{id:c.g.id,name:c.g.name},user:{id:c.member.id,name:c.member.displayName,manager:c.manager,admin:c.member.id===c.g.ownerId||c.member.permissions.has(P.Administrator)},panels:c.manager?panels:panels.map(p=>({id:p.id,title:p.title})),tickets:rows,stats,rounds:rounds.rows,settings:c.manager?c.cfg:null,roles:allRoles?[...allRoles.values()].filter(r=>r.id!==c.g.id&&!r.managed).map(r=>({id:r.id,name:r.name})):[],channels:channels?[...channels.values()].filter(ch=>ch&&(ch.type===ChannelType.GuildText||ch.type===ChannelType.GuildCategory)).map(ch=>({id:ch!.id,name:ch!.name,type:ch!.type})):[]};
+ },
+ async caseDetail(c,id){
+  const {t,p}=await resolveTicket({},c,id);reviewerOnly(c,t,p);
+  const round=await currentRound(t);
+  const votes=round?(await query('SELECT actor,choice,reason,at FROM votes WHERE round_id=$1 ORDER BY at',[round.id])).rows:[];
+  const opinions=(await query('SELECT actor,body,at FROM opinions WHERE ticket_id=$1 AND NOT EXISTS(SELECT 1 FROM recusals WHERE recusals.ticket_id=opinions.ticket_id AND recusals.actor=opinions.actor) ORDER BY at',[t.id])).rows;
+  const noteRows=c.manager?(await query('SELECT actor,body,at FROM notes WHERE ticket_id=$1 ORDER BY id DESC',[t.id])).rows:[];
+  const events=c.manager?(await query('SELECT actor,action,detail,at FROM audit WHERE ticket_id=$1 ORDER BY id DESC LIMIT 200',[t.id])).rows:[];
+  const result=round?tally(votes as any,round.quorum,round.threshold):null;
+  const active=round?.status==='open'&&round.deadline.getTime()>Date.now();
+  const archive=c.manager?await one('SELECT 1 FROM transcripts WHERE ticket_id=$1 LIMIT 1',[t.id]):null;
+  return {ticket:t,panel:{title:p.title},round:round?{...round,active}:null,result:result?{...result,recommendation:active?null:result.recommendation}:null,opinions:opinions.map((o,n)=>({actor:c.manager?o.actor:'Reviewer '+(n+1),body:o.body,at:o.at})),votes:c.manager?votes:[],ownVote:votes.find(v=>v.actor===c.member.id)??null,notes:noteRows,audit:events,hasArchive:!!archive,attachments:c.manager?(await query('SELECT attachment_id,filename,size,error FROM archive_files WHERE ticket_id=$1',[t.id])).rows:[]};
+ },
+ async savePanel(c,id,body){
+  managerOnly(c);return serial('config:'+c.g.id,async()=>{
+  const current=await webContext(c.g.id,c.member.id);if(!current?.manager)err('Management access revoked.');c=current!;
+  const data=validatePanel(body);await category(c.g,data.category_id);await roles(c.g,data.staff_roles.join(' '));
+  let p:Panel;
+  if(id){
+   const prev=await getPanel(c.g.id,id);const next={...prev,...data};
+   const affected=(await query("SELECT * FROM tickets WHERE panel_id=$1 AND status='open'",[prev.id])).rows as Ticket[];
+   const synced:Ticket[]=[];
+   try{for(const t of affected){await serial('ticket:'+t.id,()=>sync(c,t,next,false));synced.push(t);}
+    p=await patch<Panel>('panels','id',prev.id,data);
+   }catch(e){for(const t of synced)await sync(c,t,prev,false).catch(()=>{});throw e;}
+   await updatePublished(c,p);await guildAudit(c,'Updated ticket opener',p.id);
+  }else{
+   const keys=Object.keys(data);p=(await one<Panel>('INSERT INTO panels(guild_id,'+keys.join(',')+') VALUES('+[c.g.id,...Object.values(data)].map((_,n)=>'$'+(n+1)).join(',')+') RETURNING *',[c.g.id,...Object.values(data)]))!;
+   await guildAudit(c,'Created ticket opener',p.id);
+  }
+  return p;
+  });
+ },
+ async publishPanel(c,id,channelId){
+  managerOnly(c);return serial('config:'+c.g.id,async()=>{
+   const current=await webContext(c.g.id,c.member.id);if(!current?.manager)err('Management access revoked.');c=current!;
+   const p=await getPanel(c.g.id,id);if(!p.active)err('Enable the opener before publishing.');
+   const ch=await textChannel(c.g,channelId);const msg=await ch.send({...opener(p),flags:v2} as any);
+   const next=await patch<Panel>('panels','id',p.id,{channel_id:ch.id,message_id:msg.id});
+   if(p.channel_id&&p.message_id){const old=await c.g.channels.fetch(p.channel_id).catch(()=>null);if(old?.type===ChannelType.GuildText)await old.messages.edit(p.message_id,{...card(p.title,'This opener has been replaced.'),flags:v2} as any).catch(()=>{});}
+   await guildAudit(c,'Published ticket opener',p.id+' → '+channelId);return next;
+  });
+ },
+ async saveSettings(c,body){
+  managerOnly(c);return serial('config:'+c.g.id,async()=>{
+   const current=await webContext(c.g.id,c.member.id);if(!current?.manager)err('Management access revoked.');c=current!;
+   const old=await config(c.g.id);const data=validateSettings(body);
+   const roleChanged=JSON.stringify([...data.manager_roles].sort())!==JSON.stringify([...old.manager_roles].sort());
+   if(roleChanged&&c.member.id!==c.g.ownerId&&!c.member.permissions.has(P.Administrator))err('Only the server owner or administrator can change management roles.');
+   await roles(c.g,data.manager_roles.join(' '),false);
+   for(const set of Object.values(data.command_roles))await roles(c.g,set.join(' '),false);
+   const next={...c,cfg:{...old,...data}};
+   if(data.archive_channel)await privateArchiveChannel(next,data.archive_channel);if(data.archive_category)await category(c.g,data.archive_category);
+   const synced:{t:Ticket;p:Panel}[]=[];
+   try{if(roleChanged){const tickets=(await query("SELECT * FROM tickets WHERE guild_id=$1 AND status IN ('open','closed')",[c.g.id])).rows as Ticket[];
+     for(const t of tickets){const p=await getPanel(c.g.id,t.panel_id);await serial('ticket:'+t.id,()=>sync(next,t,p,false));synced.push({t,p});}}
+     const saved=await patch<Config>('guild_settings','guild_id',c.g.id,data);await guildAudit(c,'Updated server settings','Management, archives, voting, commands and messages');return saved;
+   }catch(e){for(const {t,p} of synced)await sync({...c,cfg:old},t,p,false).catch(()=>{});throw e;}
+  });
+ },
+ async act(c,id,action,body){
+  const supported=['claim','unclaim','transfer','add','remove','close','reopen','lock','unlock','delete','rename','priority','note','escalate','move','respond','opinion','vote-start','vote','vote-end','recuse','verdict'];
+  if(!supported.includes(action))err('Unsupported ticket action.');
+  const required=(key:string,max:number)=>{const v=body[key];if(typeof v!=='string'||!v.trim()||v.length>max)err('Enter a valid '+key+'.');return v.trim();};
+  if(['add','remove','transfer'].includes(action))required('member',25);
+  if(action==='move')required('category',25);
+  if(['respond','note','opinion'].includes(action))required('message',3500);
+  if(['close','escalate','recuse','vote','verdict'].includes(action))required('reason',action==='verdict'?3000:action==='vote'?2000:1000);
+  if(action==='rename')required('name',65);
+  if(action==='priority'&&!['Low','Normal','High','Urgent'].includes(body.level))err('Invalid priority.');
+  if(action==='vote'&&!choices.includes(body.choice))err('Invalid vote.');
+  if(action==='verdict'&&!['accept','reduce','deny'].includes(body.choice))err('Invalid verdict.');
+  if(action==='delete'&&body.confirm!=='DELETE')err('Type DELETE to confirm.');
+  const validId=(x:string)=>{if(!/^\d{17,20}$/.test(x))err('Invalid Discord ID.');return x;};
+  return serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{
+   const fresh=await webContext(c.g.id,c.member.id);if(!fresh)err('Access revoked.');const {t,p}=await resolveTicket({},fresh!,id);reviewerOnly(fresh!,t,p);
+   const i={deferred:false,replied:false,reply:async()=>({ok:true}),options:{getString:(key:string)=>typeof body[key]==='string'?body[key]:null,getUser:()=>({id:validId(body.member)}),getChannel:()=>({id:validId(body.category)})}};
+   await ticketCommand(i,fresh!,t,p,action,action==='delete'?'DELETE':undefined);return {ok:true};
+  }));
+ },
+ async archive(c,id,kind,attachmentId){
+  managerOnly(c);const {t,p}=await resolveTicket({},c,id);reviewerOnly(c,t,p);
+  if(kind==='attachment')return archivedAttachment(t.id,attachmentId??'');
+  if(kind==='management')return {name:'appeal-'+ticketNumber(t.id)+'-management.txt',attachment:Buffer.from(await managementRecord(t))};
+  const snapshots=(await query('SELECT body,created_at FROM transcripts WHERE ticket_id=$1 ORDER BY id',[t.id])).rows;
+  if(!snapshots.length)err('No transcript is saved for this case.');
+  return {name:'appeal-'+ticketNumber(t.id)+'.txt',attachment:Buffer.from(snapshots.map((x,n)=>'===== ARCHIVE '+(n+1)+' · '+x.created_at.toISOString()+' =====\n'+x.body).join('\n\n'))};
+ },
+ async audit(c){managerOnly(c);return {settings:(await query('SELECT actor,action,detail,at FROM guild_audit WHERE guild_id=$1 ORDER BY id DESC LIMIT 200',[c.g.id])).rows,cases:(await query('SELECT a.ticket_id,a.actor,a.action,a.detail,a.at FROM audit a JOIN tickets t ON t.id=a.ticket_id WHERE t.guild_id=$1 AND t.owner_id<>$2 ORDER BY a.id DESC LIMIT 200',[c.g.id,c.member.id])).rows};}
+};
+
+start().catch(e=>{console.error('Startup failed',e instanceof Error?e.name:'Error');process.exit(1);});

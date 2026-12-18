@@ -52,3 +52,30 @@ npm start
 ```
 
 Local tests cover role and channel permission construction, lock/close/remove behavior, vote recommendations, command registration definitions, Components V2 payload structure, naming and same-ticket serialization. Live Discord interaction and Railway integration tests require actual credentials and a test guild.
+
+## Web control panel
+
+The Discord bot and dashboard run in the same service on port 8080 (or PORT).
+Create a Railway public domain pointing at that port, set DASHBOARD_URL to its
+HTTPS origin, add DISCORD_CLIENT_SECRET directly to Railway, and register
+DASHBOARD_URL + /auth/callback as a redirect URI in the bot application's Discord
+OAuth2 settings. The client ID is the running bot application's ID. The web
+server continues to run even when OAuth is unconfigured; login fails closed.
+
+After Discord login, only servers where the bot and user are members are listed.
+Every request checks current Discord membership and roles. Management-only
+features include panel configuration and publishing, role/command controls,
+message titles, audit logs, private transcript and attachment downloads, and
+individual vote identities. Authorized reviewers only see their assigned
+roles' open cases, aggregate voting, and anonymous opinions. Case actions reuse
+the Discord bot's existing action paths. Sessions expire after eight hours,
+use hashed random tokens and secure HTTP-only cookies, and mutations require a
+same-origin request and a session-specific CSRF token. No secrets are sent to
+the browser. Management role changes require server owner/administrator.
+
+The dashboard adds non-destructive schema migrations automatically. The live
+panel preview approximates the Components V2 layout; Discord determines actual
+appearance. The current bot supports four customizable notification titles,
+plus per-panel text, image, question, button label and color. The Discord
+server owner remains responsible for ensuring existing archived files and
+archive channels retain appropriate access when management roles change.

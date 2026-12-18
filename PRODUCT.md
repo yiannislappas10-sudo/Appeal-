@@ -1,0 +1,2 @@
+# Appeal Control Panel
+Operate-mode dashboard for Discord server managers and authorized reviewers. Manage appeals and tickets, publish Components V2 panels, configure role access and voting, and retrieve confidential case records. The website and bot share one PostgreSQL database and one Discord client. The user requested a white/navy interface with simple symbols, restrained decoration and practical editing.

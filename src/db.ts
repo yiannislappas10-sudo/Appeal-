@@ -1,8 +1,8 @@
 import pg from 'pg';
 const {Pool}=pg;
 export const pool = new Pool({connectionString: process.env.DATABASE_URL, max:5});
-export type Config={guild_id:string; manager_roles:string[]; archive_channel:string|null; archive_category:string|null; quorum:number; threshold:number; vote_hours:number;};
-export type Panel={id:string; guild_id:string; title:string; description:string; button_label:string; color:number; welcome:string; question:string; category_id:string; staff_roles:string[]; max_open:number; cooldown:number; require_claim:boolean; channel_id:string|null; message_id:string|null; active:boolean;};
+export type Config={guild_id:string; manager_roles:string[]; archive_channel:string|null; archive_category:string|null; quorum:number; threshold:number; vote_hours:number; message_templates?:Record<string,string>; command_roles?:Record<string,string[]>;};
+export type Panel={id:string; guild_id:string; title:string; description:string; button_label:string; color:number; welcome:string; question:string; category_id:string; staff_roles:string[]; max_open:number; cooldown:number; require_claim:boolean; channel_id:string|null; message_id:string|null; active:boolean; image_url?:string|null; channel_prefix?:string;};
 export type Ticket={id:string; guild_id:string; panel_id:string; owner_id:string; channel_id:string|null; header_id:string|null; status:string; claimed_by:string|null; participants:string[]; locked:boolean; waiting:boolean; escalated:boolean; priority:string; custom_name:string|null; answer:string; close_reason:string|null; verdict:string|null; verdict_reason:string|null; created_at:Date; closed_at:Date|null;};
 export const query=(sql:string,params:unknown[]=[])=>pool.query(sql,params);
 export const one=async<T>(sql:string,params:unknown[]=[]):Promise<T|undefined> => (await query(sql,params)).rows[0] as T|undefined;
@@ -20,6 +20,13 @@ export async function init(){
  CREATE TABLE IF NOT EXISTS votes (round_id bigint NOT NULL REFERENCES rounds(id), actor text NOT NULL, choice text NOT NULL CHECK(choice IN ('accept','reduce','deny','abstain')), reason text NOT NULL, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(round_id,actor));
  CREATE TABLE IF NOT EXISTS recusals (ticket_id bigint NOT NULL REFERENCES tickets(id), actor text NOT NULL, reason text NOT NULL, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(ticket_id,actor));
  CREATE TABLE IF NOT EXISTS transcripts (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,ticket_id bigint NOT NULL REFERENCES tickets(id), body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS message_templates jsonb NOT NULL DEFAULT '{}';
+ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS command_roles jsonb NOT NULL DEFAULT '{}';
+ ALTER TABLE panels ADD COLUMN IF NOT EXISTS image_url text;
+ ALTER TABLE panels ADD COLUMN IF NOT EXISTS channel_prefix text NOT NULL DEFAULT 'appeal';
+ CREATE TABLE IF NOT EXISTS guild_audit (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,guild_id text NOT NULL,actor text NOT NULL,action text NOT NULL,detail text NOT NULL DEFAULT '',at timestamptz NOT NULL DEFAULT now());
+ CREATE TABLE IF NOT EXISTS web_sessions (token_hash text PRIMARY KEY,user_id text NOT NULL,username text NOT NULL,guild_ids text[] NOT NULL,csrf text NOT NULL,expires_at timestamptz NOT NULL);
+ CREATE INDEX IF NOT EXISTS web_sessions_expiry ON web_sessions(expires_at);
  CREATE TABLE IF NOT EXISTS archive_files (ticket_id bigint NOT NULL REFERENCES tickets(id), attachment_id text NOT NULL, filename text NOT NULL, disk_path text, size bigint, error text, PRIMARY KEY(ticket_id,attachment_id));
  `);
 }
