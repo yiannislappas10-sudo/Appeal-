@@ -1,3 +1,4 @@
+import {validateBuilder} from './panel-builder.js';
 import type {Config} from './db.js';
 export const messageDefaults={opened_title:'Ticket opened',response_title:'Response from {reviewer}',closed_title:'Appeal #{case} closed',verdict_title:'Appeal verdict — {verdict}'} as const;
 export type MessageKey=keyof typeof messageDefaults;
@@ -25,7 +26,7 @@ export function validatePanel(v:any){
  const channel_prefix=stringField(v.channel_prefix??'appeal','Channel prefix',65);if(!/^[a-z0-9-]+$/.test(channel_prefix))return fail('Channel prefix must contain lowercase letters, numbers and hyphens.');
  if(typeof v.require_claim!=='boolean'||typeof v.active!=='boolean')return fail('Invalid toggle.');
  const staff_roles=roleIds(v.staff_roles);if(!staff_roles.length)return fail('Select at least one reviewer role.');
- return {title:stringField(v.title,'Title',100),description:stringField(v.description,'Description',1500),button_label:stringField(v.button_label,'Button label',80),welcome:stringField(v.welcome,'Welcome message',500),question:stringField(v.question,'Opening question',200),category_id:snowflake(v.category_id),staff_roles,color,max_open:numberField(v.max_open,'Ticket limit',1,10),cooldown:numberField(v.cooldown,'Cooldown',0,86400),require_claim:v.require_claim,active:v.active,image_url:image_url||null,channel_prefix};
+ return {title:stringField(v.title,'Title',100),description:stringField(v.description,'Description',1500),button_label:stringField(v.button_label,'Button label',80),welcome:stringField(v.welcome,'Welcome message',500),question:stringField(v.question,'Opening question',200),category_id:snowflake(v.category_id),staff_roles,color,max_open:numberField(v.max_open,'Ticket limit',1,10),cooldown:numberField(v.cooldown,'Cooldown',0,86400),require_claim:v.require_claim,active:v.active,image_url:image_url||null,channel_prefix,builder:validateBuilder(v.builder)};
 }
 export function validateSettings(v:any){
  const templates:Record<string,string>={};

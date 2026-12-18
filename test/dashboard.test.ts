@@ -31,3 +31,16 @@ test('website never exposes case, settings, archive or audit routes without a se
   assert.equal((await fetch(url+'/health')).status,200);
  }finally{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));}
 });
+test('multi-type opener supports buttons and dropdown, separate questions, and extra templates',async()=>{
+ const {opener}=await import('../src/ui.js');
+ const b={mode:'both',routes:[{id:'ban',label:'Ban',style:1,category_id:cat,questions:[{label:'Why?',required:true,long:true},{label:'Evidence?',required:false,long:false}]},{id:'mute',label:'Mute',style:2,questions:[{label:'Explain',required:true,long:true}]}],extras:[{id:'rules',kind:'info',label:'Rules',value:'Be respectful',style:2},{id:'site',kind:'link',label:'Website',value:'https://example.org',style:2}]};
+ const validated=validatePanel({...p,builder:b});
+ const payload=opener({...p,...validated,id:'1',guild_id:cat,channel_id:null,message_id:null});
+ const components=payload.components[0].components as any[];
+ assert.ok(components.some(c=>c.type===12&&c.items[0].media.url===p.image_url));
+ assert.ok(components.some(c=>c.components?.some((x:any)=>x.custom_id==='open:1:ban')));
+ assert.ok(components.some(c=>c.components?.some((x:any)=>x.custom_id==='open-select:1'&&x.options.length===2)));
+ assert.ok(components.some(c=>c.components?.some((x:any)=>x.url==='https://example.org')));
+ assert.throws(()=>validatePanel({...p,builder:{...b,routes:[{...b.routes[0],questions:Array(6).fill(b.routes[0].questions[0])}]}}));
+ assert.throws(()=>validatePanel({...p,builder:{...b,extras:[{...b.extras[1],value:'javascript:alert(1)'}]}}));
+});

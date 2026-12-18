@@ -1,3 +1,6 @@
+import {savePanelImage} from './panel-image.js';
+import {createHash} from 'node:crypto';
+import {getBuilder} from './panel-builder.js';
 import {Client,GatewayIntentBits,PermissionFlagsBits as P,ChannelType,MessageFlags,ButtonStyle,ModalBuilder,TextInputBuilder,TextInputStyle,ActionRowBuilder, type GuildMember,type Guild,type TextChannel} from 'discord.js';
 import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type Panel,type Ticket,type Config} from './db.js';
 import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
@@ -33,6 +36,7 @@ function modal(i:any,customId:string,title:string,fields:{id:string;label:string
  }
  return i.showModal(m);
 }
+const formVersion=(p:Panel)=>createHash('sha256').update(JSON.stringify(getBuilder(p))).digest('hex').slice(0,12);
 const val=(i:any,k:string)=>i.fields.getTextInputValue(k).trim();
 const s=(i:any,k:string)=>i.options.getString(k) as string|null;
 const actor=(i:any)=>i.user.id as string;
@@ -53,7 +57,7 @@ async function getPanel(guild:string,id:string){return await panelById(guild,idO
 async function resolveTicket(i:any,c:Ctx,id?:string){
  const t=id?await ticketById(c.g.id,idOnly(id)):await one<Ticket>('SELECT * FROM tickets WHERE guild_id=$1 AND channel_id=$2',[c.g.id,i.channelId]);
  if(!t)err('Ticket not found. Use this inside a ticket or supply a case ID.');
- return {t:t!,p:await getPanel(c.g.id,t!.panel_id)};
+ const p=await getPanel(c.g.id,t!.panel_id);return {t:t!,p:{...p,category_id:t!.route_category||p.category_id}};
 }
 async function getChannel(g:Guild,t:Ticket):Promise<TextChannel>{
  if(!t.channel_id)err('Ticket channel is unavailable.');
@@ -132,7 +136,7 @@ async function panelAction(i:any,c:Ctx,action:string,id:string){
  case 'style':return modal(i,'form:style:'+id,'Panel appearance',[{id:'label',label:'Button label',value:p.button_label,max:80},{id:'color',label:'Hex accent color',value:p.color.toString(16).padStart(6,'0'),max:7}]);
  case 'rules':return modal(i,'form:rules:'+id,'Panel rules',[{id:'category',label:'Destination category ID',value:p.category_id,max:25},{id:'staff',label:'Staff role IDs',value:p.staff_roles.join(' '),max:400},{id:'max',label:'Maximum open tickets (1-10)',value:String(p.max_open),max:2},{id:'cooldown',label:'Opening cooldown (seconds)',value:String(p.cooldown),max:6},{id:'claim',label:'Require claim? yes/no',value:p.require_claim?'yes':'no',max:3}]);
  case 'duplicate':{
- const clone=(await one<Panel>('INSERT INTO panels(guild_id,title,description,button_label,color,welcome,question,category_id,staff_roles,max_open,cooldown,require_claim) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *',[p.guild_id,p.title.slice(0,90)+' Copy',p.description,p.button_label,p.color,p.welcome,p.question,p.category_id,p.staff_roles,p.max_open,p.cooldown,p.require_claim]))!;
+ const clone=(await one<Panel>('INSERT INTO panels(guild_id,title,description,button_label,color,welcome,question,category_id,staff_roles,max_open,cooldown,require_claim,image_url,channel_prefix,builder) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *',[p.guild_id,p.title.slice(0,90)+' Copy',p.description,p.button_label,p.color,p.welcome,p.question,p.category_id,p.staff_roles,p.max_open,p.cooldown,p.require_claim,p.image_url,p.channel_prefix||'appeal',p.builder]))!;
  return panelMenu(i,clone);}
  case 'toggle':{const updated=await patch<Panel>('panels','id',p.id,{active:!p.active});await updatePublished(c,updated);return panelMenu(i,updated);}
  }
@@ -143,8 +147,8 @@ async function updatePublished(c:Ctx,p:Panel){
  if(ch?.type===ChannelType.GuildText)await ch.messages.edit(p.message_id,{...(p.active?opener(p):card(p.title,'This opener is disabled.')),flags:v2} as any).catch(()=>{});
 }
 function int(s:string,min:number,max:number){const n=Number(s);if(!/^\d+$/.test(s)||!Number.isInteger(n)||n<min||n>max)err('Expected an integer between '+min+' and '+max+'.');return n;}
-async function forms(i:any,c:Ctx,action:string,id?:string){
- if(action==='open')return openTicket(i,c,id!);
+async function forms(i:any,c:Ctx,action:string,id?:string,routeId?:string,version?:string){
+ if(action==='open')return openTicket(i,c,id!,routeId,version);
  managerOnly(c);await defer(i);
  if(action==='create'){
  const cat=await category(c.g,val(i,'category'));const staff=await roles(c.g,val(i,'staff'));
@@ -185,17 +189,20 @@ async function forms(i:any,c:Ctx,action:string,id?:string){
  }else err('Unknown configuration action.');
  const updated=await patch<Panel>('panels','id',p.id,fields);await updatePublished(c,updated);return panelMenu(i,updated);
 }
-async function openTicket(i:any,c:Ctx,id:string){
+async function openTicket(i:any,c:Ctx,id:string,routeId?:string,version?:string){
  await defer(i);
  return serial('open:'+c.g.id+':'+c.member.id,async()=>{
- const p=await getPanel(c.g.id,id);if(!p.active||!p.message_id)err('This ticket opener is unavailable.');
+ const p=await getPanel(c.g.id,id);if(!p.active||!p.message_id||p.channel_id!==i.channelId||i.message?.id!==p.message_id)err('This ticket opener is unavailable.');
+ if(routeId&&version!==formVersion(p))err('The opener changed. Please open the form again.');
+ const route=getBuilder(p).routes.find(r=>r.id===(routeId||'default'));if(!route) return err('Ticket type changed. Open the form again.');
+ const answers=routeId?route.questions.map((q,n)=>q.label+': '+val(i,'q'+n)).join('\n\n'):val(i,'answer');
  const count=(await one<{count:string}>("SELECT count(*) FROM tickets WHERE panel_id=$1 AND owner_id=$2 AND status IN ('pending','open','closing')",[p.id,c.member.id]))!;
  if(Number(count.count)>=p.max_open)err('You already reached the open ticket limit.');
  const last=await one<{created_at:Date}>('SELECT created_at FROM tickets WHERE panel_id=$1 AND owner_id=$2 ORDER BY created_at DESC LIMIT 1',[p.id,c.member.id]);
  if(last&&Date.now()-last.created_at.getTime()<p.cooldown*1000)err('Please wait for the ticket opening cooldown.');
- const t=(await one<Ticket>("INSERT INTO tickets(guild_id,panel_id,owner_id,answer,custom_name) VALUES($1,$2,$3,$4,$5) RETURNING *",[c.g.id,p.id,c.member.id,val(i,'answer'),p.channel_prefix||'appeal']))!;
+ const t=(await one<Ticket>("INSERT INTO tickets(guild_id,panel_id,owner_id,answer,custom_name,route_label,route_category) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *",[c.g.id,p.id,c.member.id,answers,p.channel_prefix||'appeal',routeId?route.label:null,route.category_id]))!;
  let ch:TextChannel|undefined;try{
- ch=await c.g.channels.create({name:channelName(t),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles),topic:'Appeal #'+ticketNumber(t.id)+' | '+t.owner_id});
+ ch=await c.g.channels.create({name:channelName(t),type:ChannelType.GuildText,parent:route.category_id||p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles),topic:'Appeal #'+ticketNumber(t.id)+' | '+t.owner_id});
  const current={...t,status:'open',channel_id:ch.id};
  const message=await ch.send({...header(current,p),flags:v2} as any);
  await patch<Ticket>('tickets','id',t.id,{channel_id:ch.id,header_id:message.id,status:'open'});await audit(t.id,c.member.id,'Opened');
@@ -392,10 +399,13 @@ client.on('interactionCreate',async(i:any)=>{
  try{
   // Modal-opening interactions cannot be deferred. All other slow work is acknowledged early.
   if(i.isChatInputCommand()&&i.commandName!=='delete'||i.isModalSubmit())await defer(i);
-  if(i.isButton()&&i.customId.startsWith('open:')){
-   const c=await context(i);const p=await getPanel(c.g.id,i.customId.split(':')[1]);
+  if((i.isButton()&&i.customId.startsWith('open:'))||(i.isStringSelectMenu()&&i.customId.startsWith('open-select:'))||(i.isButton()&&i.customId.startsWith('panel-info:'))){
+   const c=await context(i);const [ns,id,rid]=i.customId.split(':');const p=await getPanel(c.g.id,id);
    if(!p.active||p.message_id!==i.message.id||p.channel_id!==i.channelId)err('This panel is not currently published.');
-   return await modal(i,'form:open:'+p.id,'Open appeal',[{id:'answer',label:p.question.slice(0,45),long:true,max:2000}]);
+   const b=getBuilder(p);
+   if(ns==='panel-info'){const x=b.extras.find(x=>x.id===rid&&x.kind==='info');if(!x)return err('Button unavailable.');return reply(i,x.label,x.value);}
+   const route=b.routes.find(r=>r.id===(i.isStringSelectMenu()?i.values[0]:rid||'default'));if(!route)return err('Ticket type unavailable.');
+   return await modal(i,'form:open:'+p.id+':'+route.id+':'+formVersion(p),route.label,route.questions.map((q,n)=>({id:'q'+n,label:q.label,long:q.long,optional:!q.required,max:500})));
   }
   const c=await context(i);
   if(i.isButton()||i.isStringSelectMenu()){
@@ -406,8 +416,8 @@ client.on('interactionCreate',async(i:any)=>{
    err('Unrecognized control.');
   }
   if(i.isModalSubmit()){
-   const [ns,action,id]=i.customId.split(':');
-   if(ns==='form')return await serial('config:'+c.g.id,async()=>forms(i,await context(i),action,id));
+   const [ns,action,id,routeId,version]=i.customId.split(':');
+   if(ns==='form')return await serial('config:'+c.g.id,async()=>forms(i,await context(i),action,id,routeId,version));
    if(ns==='ticketform')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i);const {t,p}=await resolveTicket(i,fresh,id);return ticketCommand(i,fresh,t,p,action,val(i,'value'));}));
    err('Unrecognized form.');
   }
@@ -475,7 +485,7 @@ const webHandlers:DashboardContext<Ctx>={
   const pp=(await query('SELECT * FROM panels WHERE guild_id=$1 ORDER BY id DESC',[c.g.id])).rows as Panel[];
   const panels=pp.filter(p=>c.manager||p.staff_roles.some(r=>c.member.roles.cache.has(r)));
   const ids=panels.map(p=>p.id);
-  const rows=(await query("SELECT id,panel_id,owner_id,channel_id,status,claimed_by,locked,waiting,escalated,priority,verdict,created_at,closed_at FROM tickets WHERE guild_id=$1 AND owner_id<>$2 AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[]))) ORDER BY id DESC LIMIT 500",[c.g.id,c.member.id,c.manager,ids])).rows;
+  const rows=(await query("SELECT id,panel_id,route_label,owner_id,channel_id,status,claimed_by,locked,waiting,escalated,priority,verdict,created_at,closed_at FROM tickets WHERE guild_id=$1 AND owner_id<>$2 AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[]))) ORDER BY id DESC LIMIT 500",[c.g.id,c.member.id,c.manager,ids])).rows;
   const stats=(await query("SELECT count(*) FILTER(WHERE status='open') AS open,count(*) FILTER(WHERE status IN ('closed','deleted')) AS archived,count(*) FILTER(WHERE verdict='accept') AS accepted,count(*) FILTER(WHERE verdict='deny') AS denied FROM tickets WHERE guild_id=$1 AND owner_id<>$2 AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[])))",[c.g.id,c.member.id,c.manager,ids])).rows[0];
   const rounds=await query("SELECT r.ticket_id,r.deadline FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE t.guild_id=$1 AND t.owner_id<>$2 AND t.status='open' AND r.status='open' AND r.deadline>now() AND ($3::boolean OR t.panel_id=ANY($4::bigint[]))",[c.g.id,c.member.id,c.manager,ids]);
   const allRoles=c.manager?await c.g.roles.fetch():null;
@@ -497,10 +507,11 @@ const webHandlers:DashboardContext<Ctx>={
  async savePanel(c,id,body){
   managerOnly(c);return serial('config:'+c.g.id,async()=>{
   const current=await webContext(c.g.id,c.member.id);if(!current?.manager)err('Management access revoked.');c=current!;
-  const data=validatePanel(body);await category(c.g,data.category_id);await roles(c.g,data.staff_roles.join(' '));
+  const data=validatePanel(body);for(const r of data.builder?.routes||[])if(r.category_id)await category(c.g,r.category_id);await category(c.g,data.category_id);await roles(c.g,data.staff_roles.join(' '));
+  if(body.image_upload&&!body.remove_image)data.image_url=await savePanelImage(body.image_upload);
   let p:Panel;
   if(id){
-   const prev=await getPanel(c.g.id,id);const next={...prev,...data};
+   const prev=await getPanel(c.g.id,id);if(body.remove_image===true)data.image_url=null;else if(!data.image_url)data.image_url=prev.image_url||null;if(body.builder===undefined)data.builder=prev.builder||null;const next={...prev,...data};
    const affected=(await query("SELECT * FROM tickets WHERE panel_id=$1 AND status='open'",[prev.id])).rows as Ticket[];
    const synced:Ticket[]=[];
    try{for(const t of affected){await serial('ticket:'+t.id,()=>sync(c,t,next,false));synced.push(t);}
@@ -518,7 +529,7 @@ const webHandlers:DashboardContext<Ctx>={
   managerOnly(c);return serial('config:'+c.g.id,async()=>{
    const current=await webContext(c.g.id,c.member.id);if(!current?.manager)err('Management access revoked.');c=current!;
    const p=await getPanel(c.g.id,id);if(!p.active)err('Enable the opener before publishing.');
-   const ch=await textChannel(c.g,channelId);const msg=await ch.send({...opener(p),flags:v2} as any);
+   const ch=await textChannel(c.g,channelId);if(p.channel_id===channelId&&p.message_id){const existing=await ch.messages.fetch(p.message_id).catch(()=>null);if(existing){await existing.edit({...opener(p),flags:v2} as any);await guildAudit(c,'Updated published opener',p.id);return p;}}const msg=await ch.send({...opener(p),flags:v2} as any);
    const next=await patch<Panel>('panels','id',p.id,{channel_id:ch.id,message_id:msg.id});
    if(p.channel_id&&p.message_id){const old=await c.g.channels.fetch(p.channel_id).catch(()=>null);if(old?.type===ChannelType.GuildText)await old.messages.edit(p.message_id,{...card(p.title,'This opener has been replaced.'),flags:v2} as any).catch(()=>{});}
    await guildAudit(c,'Published ticket opener',p.id+' → '+channelId);return next;

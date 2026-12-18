@@ -1,3 +1,4 @@
+import {loadPanelImage} from './panel-image.js';
 import {createServer,type IncomingMessage,type ServerResponse} from 'node:http';
 import {randomBytes,createHash,timingSafeEqual} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -26,10 +27,10 @@ class HttpError extends Error{constructor(public status:number,message:string){s
 const httpError=(status:number,message:string):never=>{throw new HttpError(status,message);};
 const json=(res:ServerResponse,data:unknown,status=200)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(data));};
 const redirect=(res:ServerResponse,path:string,headers:Record<string,string|string[]>={})=>{res.writeHead(302,{Location:path,...headers});res.end();};
-async function readBody(req:IncomingMessage){
+async function readBody(req:IncomingMessage,max=100_000){
  if(!req.headers['content-type']?.startsWith('application/json'))httpError(415,'Use JSON.');
  let bytes=0;const chunks:Buffer[]=[];
- for await(const chunk of req){const b=Buffer.from(chunk);bytes+=b.length;if(bytes>100_000)httpError(413,'Request too large.');chunks.push(b);}
+ for await(const chunk of req){const b=Buffer.from(chunk);bytes+=b.length;if(bytes>max)httpError(413,'Request too large.');chunks.push(b);}
  try{const parsed=JSON.parse(Buffer.concat(chunks).toString());if(!parsed||Array.isArray(parsed)||typeof parsed!=='object')throw Error();return parsed;}catch{return httpError(400,'Invalid JSON.');}
 }
 async function session(req:IncomingMessage){
@@ -51,6 +52,7 @@ export function startDashboard<C extends Ctx>(client:Client,handlers:DashboardCo
   try{
    const url=new URL(req.url||'/', 'http://localhost');const path=url.pathname;const method=req.method||'GET';
    if(method==='GET'&&staticFiles[path]){const [file,mime]=staticFiles[path];const data=await readFile(fileURLToPath(new URL('../web/'+file,import.meta.url)));res.writeHead(200,{'Content-Type':mime});return res.end(data);}
+   if(method==='GET'&&path.startsWith('/panel-image/')){const img=await loadPanelImage(path.slice(13));if(!img)return httpError(404,'Image not found.');res.writeHead(200,{'Content-Type':img.mime,'Cache-Control':'public, max-age=86400'});return res.end(img.data);}
    if(method==='GET'&&path==='/health')return json(res,{ok:client.isReady(),bot:client.isReady()?'online':'connecting',oauth:authReady()},client.isReady()?200:503);
    if(method==='GET'&&path==='/auth/login'){
     if(!authReady())return redirect(res,'/?auth=setup');
@@ -106,7 +108,7 @@ export function startDashboard<C extends Ctx>(client:Client,handlers:DashboardCo
     res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Disposition':'attachment; filename="'+file.name.replace(/[^\w.-]/g,'_')+'"'});return res.end(file.attachment);
    }
    if(method==='POST'){
-    const body=await readBody(req);
+    const body=await readBody(req,c.manager&&section==='panel'&&!action?4_300_000:100_000);
     if(section==='case'&&id&&action)return json(res,await handlers.act(c,caseId(id),action,body));
     if(!c.manager)return httpError(403,'Management permission required.');
     if(section==='panel'&&id&&action==='publish')return json(res,await handlers.publishPanel(c,caseId(id),snowflake(body.channel_id)));

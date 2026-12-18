@@ -1,3 +1,4 @@
+import {getBuilder} from './panel-builder.js';
 import {ButtonStyle,MessageFlags,ComponentType,PermissionFlagsBits as P} from 'discord.js';
 import type {Panel,Ticket} from './db.js';
 import {ticketNumber,escapeText} from './core.js';
@@ -10,13 +11,20 @@ export const row=(...components:any[])=>({type:ComponentType.ActionRow,component
 export const select=(custom_id:string,placeholder:string,options:{label:string;value:string;description?:string}[])=>row({type:ComponentType.StringSelect,custom_id,placeholder,options});
 export const card=(title:string,body:string,controls:any[]=[],color=0x5865f2)=>({components:[{type:ComponentType.Container,accent_color:color,components:[line('## '+title.slice(0,150)),sep(),line(body.slice(0,3700)),...(controls.length?[sep(),...controls]:[])]}],allowedMentions:{parse:[]}});
 export const opener=(p:Panel)=>{
- const out=card(p.title,p.description,[row(button('open:'+p.id,p.button_label,ButtonStyle.Primary))],p.color);
+ const b=getBuilder(p), controls:any[]=[];
+ if(b.mode!=='dropdown'){
+  const buttons=b.routes.map(r=>button('open:'+p.id+':'+r.id,r.label,r.style));
+  for(let n=0;n<buttons.length;n+=5)controls.push(row(...buttons.slice(n,n+5)));
+ }
+ if(b.mode!=='buttons')controls.push(select('open-select:'+p.id,'Choose a ticket type',b.routes.map(r=>({label:r.label,value:r.id,...(r.description?{description:r.description}:{})}))));
+ if(b.extras.length)controls.push(row(...b.extras.map(x=>x.kind==='link'?{type:ComponentType.Button,style:ButtonStyle.Link,label:x.label,url:x.value}:button('panel-info:'+p.id+':'+x.id,x.label,x.style))));
+ const out=card(p.title,p.description,controls,p.color);
  if(p.image_url)out.components[0].components.splice(3,0,{type:ComponentType.MediaGallery,items:[{media:{url:p.image_url}}]} as any);
  return out;
 };
 export const header=(t:Ticket,p:Panel)=>{
  const closed=t.status!=='open';
- const body=[p.welcome,'','**Opened by:** <@'+t.owner_id+'>','**Assigned reviewer:** '+(t.claimed_by?'<@'+t.claimed_by+'>':'Unclaimed'),'**Status:** '+(closed?t.status:(t.locked?'Locked':t.waiting?'Awaiting response':'Open')),'**Priority:** '+t.priority,(t.escalated?'**Escalated to management**':''),'','**Question:** '+escapeText(p.question),'**Appeal:** '+escapeText(t.answer)].filter(Boolean).join('\n');
+ const body=[p.welcome,'','**Opened by:** <@'+t.owner_id+'>','**Assigned reviewer:** '+(t.claimed_by?'<@'+t.claimed_by+'>':'Unclaimed'),'**Status:** '+(closed?t.status:(t.locked?'Locked':t.waiting?'Awaiting response':'Open')),'**Priority:** '+t.priority,(t.escalated?'**Escalated to management**':''),'',...(t.route_label?['**Ticket type:** '+escapeText(t.route_label),'**Responses:** '+escapeText(t.answer)]:['**Question:** '+escapeText(p.question),'**Appeal:** '+escapeText(t.answer)])].filter(Boolean).join('\n');
  return card('Appeal #'+ticketNumber(t.id),body,[row(button('ticket:claim:'+t.id,t.claimed_by?'Unclaim':'Claim'),button('ticket:manage:'+t.id,'Manage'),button('ticket:close:'+t.id,'Close',ButtonStyle.Danger,closed))],closed?0xb34444:p.color);
 };
 export const basicView=[P.ViewChannel,P.ReadMessageHistory];
