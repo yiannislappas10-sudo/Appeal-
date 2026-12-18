@@ -29,3 +29,9 @@ test('IDs are validated and deduplicated',()=>{const id='123456789012345678';ass
 test('Components V2 opener and header have container and no allowed mentions',()=>{for(const panel of [opener(p),header(t,p),card('x','y')]){assert.equal(panel.components[0].type,17);assert.deepEqual(panel.allowedMentions.parse,[]);}});
 test('all commands unique and valid',()=>{assert.equal(new Set(commands.map(c=>c.name)).size,commands.length);assert.ok(commands.some(c=>c.name==='ticket-manager'));assert.ok(commands.some(c=>c.name==='vote-results'));});
 test('same-ticket mutations are serialized even after error',async()=>{const order:number[]=[];const a=serial('x',async()=>{order.push(1);await new Promise(r=>setTimeout(r,5));order.push(2);throw Error('test');});const b=serial('x',async()=>order.push(3));await assert.rejects(a);await b;assert.deepEqual(order,[1,2,3]);});
+test('delegated co-owner receives member-level ticket access except in their own appeal',()=>{
+ const deputy='deputy';
+ for(const status of ['open','closed']){const o=overwrites('guild','bot',{...t,status},p,['manager'],deputy).find(x=>x.id===deputy);assert.equal(o.type,1);assert.ok(o.allow.includes(P.ViewChannel));}
+ const own=overwrites('guild','bot',{...t,owner_id:deputy,status:'closed'},p,['manager'],deputy).find(x=>x.id===deputy);assert.ok(own.deny.includes(P.ViewChannel));
+ assert.equal(overwrites('guild','bot',t,p,['manager'],null).find(x=>x.id===deputy),undefined);
+});

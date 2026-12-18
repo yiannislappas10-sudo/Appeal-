@@ -44,3 +44,14 @@ test('multi-type opener supports buttons and dropdown, separate questions, and e
  assert.throws(()=>validatePanel({...p,builder:{...b,routes:[{...b.routes[0],questions:Array(6).fill(b.routes[0].questions[0])}]}}));
  assert.throws(()=>validatePanel({...p,builder:{...b,extras:[{...b.extras[1],value:'javascript:alert(1)'}]}}));
 });
+test('owner outranks delegated co-owner; delegation is scoped to the current guild configuration',async()=>{
+ const {managementTier,canOverrideVerdict}=await import('../src/dashboard-rules.js');
+ const owner='333333333333333333',deputy='1392062642453090344';
+ assert.equal(managementTier(owner,owner,false,[],{...cfg,co_owner_id:deputy}),'owner');
+ assert.equal(managementTier(deputy,owner,false,[],{...cfg,co_owner_id:deputy}),'co-owner');
+ assert.equal(managementTier(deputy,owner,false,[],cfg),'reviewer');
+ assert.equal(managementTier(deputy,owner,false,[],{...cfg,co_owner_id:null}),'reviewer');
+ assert.equal(canOverrideVerdict(deputy,owner,owner),false);
+ assert.equal(canOverrideVerdict(owner,owner,deputy),true);
+ assert.equal(canOverrideVerdict(deputy,owner,null),true);
+});
