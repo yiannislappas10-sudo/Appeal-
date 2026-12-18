@@ -2,7 +2,7 @@
 const methods: Record<string, readonly string[]> = {
  '/api/status':['GET'], '/api/me':['GET'], '/api/guild':['GET'], '/api/logs':['GET'],
  '/api/members':['GET'], '/api/settings':['GET','PUT'],
- '/api/access':['GET','PUT'], '/api/audit':['POST'], '/api/automod':['GET','PUT'], '/api/verification':['GET'],
+ '/api/access':['GET','PUT'], '/api/access/simulate':['GET'], '/api/audit':['POST'], '/api/automod':['GET','PUT'], '/api/verification':['GET'],
  '/api/verification/config':['PUT'], '/api/verification/decide':['POST'], '/api/verification/publish':['POST'],
 };
 export function slothRoute(path:string,method:string):boolean {

@@ -250,16 +250,19 @@ async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string,force=false)
 }
 async function reopenCase(i:any,c:Ctx,t:Ticket,p:Panel){
  managerOnly(c);if(!['closed','deleted'].includes(t.status))err('Only closed or deleted tickets can be reopened.');
- const next={...t,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null};
+ const previousActor=t.verdict_by||(t.verdict?(await one<{actor:string}>("SELECT actor FROM audit WHERE ticket_id=$1 AND action='Verdict' ORDER BY id DESC LIMIT 1",[t.id]))?.actor:null);
+ if(!canOverrideVerdict(c.member.id,c.g.ownerId,previousActor,c.cfg.primary_owner_id))err('Only the owner can reopen a ticket with an owner verdict.');
+ const next={...t,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null};
  let ch=t.channel_id?await c.g.channels.fetch(t.channel_id).catch(()=>null):null;
  if(ch?.type!==ChannelType.GuildText){
   const created=await c.g.channels.create({name:channelName(next),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),next,p,c.cfg.manager_roles,coOwnerIds(c.cfg),c.cfg.primary_owner_id),topic:'Reopened appeal #'+ticketNumber(t.id)});
-  try{const msg=await created.send({...header(next,p),flags:v2} as any);await patch<Ticket>('tickets','id',t.id,{channel_id:created.id,header_id:msg.id,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null});ch=created;}catch(e){await created.delete().catch(()=>{});throw e;}
+  try{const msg=await created.send({...header(next,p),flags:v2} as any);await patch<Ticket>('tickets','id',t.id,{channel_id:created.id,header_id:msg.id,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});ch=created;}catch(e){await created.delete().catch(()=>{});throw e;}
  }else{
  await ch.setParent(p.category_id,{lockPermissions:false});await sync(c,next,p);
- await patch<Ticket>('tickets','id',t.id,{status:'open',locked:false,waiting:false,closed_at:null,close_reason:null});
+ try{await patch<Ticket>('tickets','id',t.id,{status:'open',locked:false,waiting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});}catch(e){await sync(c,t,p).catch(()=>{});throw e;}
  }
- await audit(t.id,c.member.id,'Reopened');
+ await audit(t.id,c.member.id,'Reopened',t.verdict?'Previous verdict: '+t.verdict+'; reason: '+(t.verdict_reason||'None'):'No previous verdict');
+ await client.users.send(t.owner_id,{...card('Appeal reopened','Your appeal #'+ticketNumber(t.id)+' is open again in <#'+ch.id+'>.'),flags:v2} as any).catch(()=>{});
  return reply(i,'Ticket reopened','Case #'+ticketNumber(t.id)+' is open in <#'+ch.id+'>. Earlier archives remain saved.');
 }
 async function currentRound(t:Ticket){
