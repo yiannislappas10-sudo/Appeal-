@@ -22,7 +22,7 @@ test('website never exposes case, settings, archive or audit routes without a se
  const server=startDashboard(fake,{} as any);
  await once(server,'listening');const addr=server.address() as {port:number};const url='http://127.0.0.1:'+addr.port;
  try{
-  const root=await fetch(url);assert.equal(root.status,200);assert.match(await root.text(),/Appeal Control Panel/);assert.match(root.headers.get('content-security-policy')||'',/frame-ancestors 'none'/);
+  const root=await fetch(url);assert.equal(root.status,200);assert.match(await root.text(),/Appeal &amp; Sloth Control Panel/);assert.match(root.headers.get('content-security-policy')||'',/frame-ancestors 'none'/);
   assert.equal((await fetch(url+'/sloth',{redirect:'manual'})).headers.get('location'),'/auth/login?return=sloth');
   assert.equal((await fetch(url+'/sloth/api/verification')).status,401);
   assert.equal((await fetch(url+'/sloth/api/verification/bot',{method:'POST',body:'{}'})).status,404);
