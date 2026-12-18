@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url';
 import type {Client} from 'discord.js';
 import {query,one} from './db.js';
 import {snowflake} from './dashboard-rules.js';
+import {forwardSloth,slothRoute} from './sloth-gateway.js';
 type Ctx={g:{id:string;name:string};member:{id:string;displayName:string};manager:boolean;};
 export interface DashboardContext<C extends Ctx>{
  context(guildId:string,userId:string):Promise<C|null>;
@@ -16,7 +17,7 @@ export interface DashboardContext<C extends Ctx>{
  audit(c:C):Promise<unknown>;
 }
 type Session={user_id:string;username:string;guild_ids:string[];csrf:string};
-const sessionCookie='__Host-appeal-session',stateCookie='__Host-appeal-state';
+const sessionCookie='__Host-appeal-session',stateCookie='__Host-appeal-state',returnCookie='__Host-appeal-return';
 const random=()=>randomBytes(32).toString('base64url');
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const cookie=(name:string,value:string,age:number)=>name+'='+value+'; Path=/; Max-Age='+age+'; Secure; HttpOnly; SameSite=Lax';
@@ -37,7 +38,7 @@ async function session(req:IncomingMessage){
  const token=cookies(req)[sessionCookie];if(!safeToken(token))return undefined;
  return one<Session>('SELECT user_id,username,guild_ids,csrf FROM web_sessions WHERE token_hash=$1 AND expires_at>now()',[hash(token)]);
 }
-const staticFiles:Record<string,[string,string]>={'/':['index.html','text/html; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8']};
+const staticFiles:Record<string,[string,string]>={'/':['index.html','text/html; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/sloth/app.js':['sloth/app.js','text/javascript; charset=utf-8'],'/sloth/styles.css':['sloth/styles.css','text/css; charset=utf-8']};
 const caseId=(v:string)=>{if(!/^\d{1,20}$/.test(v))httpError(400,'Invalid case or panel ID.');return v;};
 const publicError=(e:unknown)=>e instanceof HttpError?e.message:e instanceof Error&&!('code' in e)&&!/(SELECT|INSERT|UPDATE|DELETE FROM|ECONN|ENOSPC|fetch failed|\/workspace|\/data)/i.test(e.message)?e.message:'Operation failed. Check bot permissions and try again.';
 export function startDashboard<C extends Ctx>(client:Client,handlers:DashboardContext<C>){
@@ -55,6 +56,23 @@ export function startDashboard<C extends Ctx>(client:Client,handlers:DashboardCo
   res.setHeader('Strict-Transport-Security','max-age=31536000');
   try{
    const url=new URL(req.url||'/', 'http://localhost');const path=url.pathname;const method=req.method||'GET';
+   if(method==='GET'&&(path==='/sloth'||path==='/sloth/')){
+    const s=await session(req);
+    if(!s)return redirect(res,'/auth/login?return=sloth');
+    if(path.endsWith('/'))return redirect(res,'/sloth');
+    const data=await readFile(fileURLToPath(new URL('../web/sloth/index.html',import.meta.url)));
+    res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});return res.end(data);
+   }
+   if(path.startsWith('/sloth/api/')){
+    const target=path.slice('/sloth'.length);
+    if(!slothRoute(target,method))return httpError(404,'Unknown Sloth operation.');
+    const s=await session(req);if(!s)return httpError(401,'Sign in with Discord.');
+    if(method!=='GET'&&(req.headers.origin!==origin||typeof req.headers['x-csrf-token']!=='string'||!equal(req.headers['x-csrf-token'],s.csrf)))return httpError(403,'Invalid request origin or session token.');
+    if(!bridgeSecret)return httpError(503,'Sloth is not configured.');
+    const body=method==='GET'?undefined:await readBody(req,100000);
+    try{const result=await forwardSloth({pathname:target,search:url.search,method,secret:bridgeSecret,userId:s.user_id,body});return json(res,result.data,result.status);}
+    catch{return httpError(502,'Sloth is temporarily unavailable. Try again shortly.');}
+   }
    if(method==='GET'&&staticFiles[path]){const [file,mime]=staticFiles[path];const data=await readFile(fileURLToPath(new URL('../web/'+file,import.meta.url)));res.writeHead(200,{'Content-Type':mime});return res.end(data);}
    if(method==='GET'&&path.startsWith('/panel-image/')){const img=await loadPanelImage(path.slice(13));if(!img)return httpError(404,'Image not found.');res.writeHead(200,{'Content-Type':img.mime,'Cache-Control':'public, max-age=86400'});return res.end(img.data);}
    if(method==='GET'&&path==='/health')return json(res,{ok:client.isReady(),bot:client.isReady()?'online':'connecting',oauth:authReady()},client.isReady()?200:503);
@@ -78,7 +96,7 @@ export function startDashboard<C extends Ctx>(client:Client,handlers:DashboardCo
     if(!authReady())return redirect(res,'/?auth=setup');
     const state=random();const u=new URL('https://discord.com/oauth2/authorize');
     u.search=new URLSearchParams({client_id:client.user!.id,response_type:'code',redirect_uri:callback,scope:'identify guilds',state}).toString();
-    return redirect(res,u.toString(),{'Set-Cookie':cookie(stateCookie,state,600)});
+    return redirect(res,u.toString(),{'Set-Cookie':[cookie(stateCookie,state,600),cookie(returnCookie,url.searchParams.get('return')==='sloth'?'sloth':'appeal',600)]});
    }
    if(method==='GET'&&path==='/auth/callback'){
     const state=url.searchParams.get('state'),expected=cookies(req)[stateCookie],code=url.searchParams.get('code');
@@ -96,7 +114,7 @@ export function startDashboard<C extends Ctx>(client:Client,handlers:DashboardCo
      await query('DELETE FROM web_sessions WHERE expires_at<=now()');
      const previous=cookies(req)[sessionCookie];if(safeToken(previous))await query('DELETE FROM web_sessions WHERE token_hash=$1',[hash(previous)]);
      await query("INSERT INTO web_sessions(token_hash,user_id,username,guild_ids,csrf,expires_at) VALUES($1,$2,$3,$4,$5,now()+interval '8 hours')",[hash(tok),id,(user.global_name||user.username).slice(0,100),guildIds,csrf]);
-     return redirect(res,'/',{'Set-Cookie':[cookie(stateCookie,'',0),cookie(sessionCookie,tok,28800)]});
+     return redirect(res,cookies(req)[returnCookie]==='sloth'?'/sloth':'/',{'Set-Cookie':[cookie(stateCookie,'',0),cookie(returnCookie,'',0),cookie(sessionCookie,tok,28800)]});
     }catch{console.warn('Dashboard OAuth failed');return redirect(res,'/?auth=failed');}
    }
    if(method==='GET'&&path==='/api/me'){

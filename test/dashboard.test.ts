@@ -23,6 +23,10 @@ test('website never exposes case, settings, archive or audit routes without a se
  await once(server,'listening');const addr=server.address() as {port:number};const url='http://127.0.0.1:'+addr.port;
  try{
   const root=await fetch(url);assert.equal(root.status,200);assert.match(await root.text(),/Appeal Control Panel/);assert.match(root.headers.get('content-security-policy')||'',/frame-ancestors 'none'/);
+  assert.equal((await fetch(url+'/sloth',{redirect:'manual'})).headers.get('location'),'/auth/login?return=sloth');
+  assert.equal((await fetch(url+'/sloth/api/verification')).status,401);
+  assert.equal((await fetch(url+'/sloth/api/verification/bot',{method:'POST',body:'{}'})).status,404);
+  assert.equal((await fetch(url+'/sloth/app.js')).status,200);
   const me=await (await fetch(url+'/api/me')).json();assert.equal(me.authenticated,false);assert.equal(me.oauthReady,false);
   for(const path of ['/api/guilds','/api/guild/'+cat+'/overview','/api/guild/'+cat+'/case/1','/api/guild/'+cat+'/archive/1','/api/guild/'+cat+'/audit'])assert.equal((await fetch(url+path)).status,401);
   assert.equal((await fetch(url+'/api/guild/'+cat+'/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
