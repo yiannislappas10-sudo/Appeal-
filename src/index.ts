@@ -5,10 +5,10 @@ import {Client,GatewayIntentBits,PermissionFlagsBits as P,ChannelType,MessageFla
 import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type Panel,type Ticket,type Config} from './db.js';
 import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
 import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices} from './core.js';
-import {commands} from './commands.js';
+import {commands,commandAction} from './commands.js';
 import {startDashboard,type DashboardContext} from './dashboard.js';
 import {messageTemplate,validatePanel,validateSettings,checkCommandRole,managementTier,canOverrideVerdict,snowflake,ownerGuild,canManageCase} from './dashboard-rules.js';
-import {collectTranscript,latestTranscript,managementRecord,archivedAttachment} from './archive.js';
+import {collectTranscript,collectMissingChannelTranscript,latestTranscript,managementRecord,archivedAttachment} from './archive.js';
 
 const token=process.env.DISCORD_TOKEN;
 if(!token||!process.env.DATABASE_URL){console.error('Set DISCORD_TOKEN and DATABASE_URL in Railway variables.');process.exit(1);}
@@ -59,9 +59,9 @@ async function resolveTicket(i:any,c:Ctx,id?:string){
  if(!t)err('Ticket not found. Use this inside a ticket or supply a case ID.');
  const p=await getPanel(c.g.id,t!.panel_id);return {t:t!,p:{...p,category_id:t!.route_category||p.category_id}};
 }
-async function getChannel(g:Guild,t:Ticket):Promise<TextChannel>{
+async function getChannel(g:Guild,t:Ticket,force=false):Promise<TextChannel>{
  if(!t.channel_id)err('Ticket channel is unavailable.');
- const ch=await g.channels.fetch(t.channel_id!);
+ const ch=await g.channels.fetch(t.channel_id!,{force});
  if(ch?.type!==ChannelType.GuildText)err('Ticket channel is unavailable.');
  return ch as TextChannel;
 }
@@ -213,11 +213,22 @@ async function openTicket(i:any,c:Ctx,id:string,routeId?:string,version?:string)
  }catch(e){if(ch)await ch.delete('Failed ticket initialization').catch(()=>{});await query("UPDATE tickets SET status='failed' WHERE id=$1",[t.id]);throw e;}
  });
 }
-async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string){
- openOnly(t);reviewerOnly(c,t,p);
+async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string,force=false){
+ openOnly(t);reviewerOnly(c,t,p);if(force)managerOnly(c);
  const active=await one('SELECT 1 FROM rounds WHERE ticket_id=$1 AND status=\'open\' AND deadline>now()',[t.id]);
- if(active&&c.tier!=='owner')err('End the active voting round before closing.');
- const ch=await getChannel(c.g,t);
+ if(active&&!force)err('End the active voting round before closing, or use Force Close.');
+ // Only treat a genuinely deleted channel as missing; permission errors must not leave a live channel exposed.
+ let ch:TextChannel|null=null;
+ if(t.channel_id){try{ch=await getChannel(c.g,t,force);}catch(e){if(!force||Number((e as any)?.code)!==10003)throw e;}}
+ if(!ch&&!force)err('Ticket channel is unavailable. Use Force Close to preserve the available case records.');
+ if(!ch){
+  await collectMissingChannelTranscript(t,reason);
+  await patch<Ticket>('tickets','id',t.id,{status:'closed',locked:true,channel_id:null,header_id:null,close_reason:reason,closed_at:new Date()});
+  await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
+  await audit(t.id,c.member.id,'Force closed (missing channel)',reason);
+  await client.users.send(t.owner_id,{...card(messageTemplate(c.cfg,'closed_title',{case:ticketNumber(t.id)}),escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
+  return reply(i,'Ticket force closed','The deleted Discord channel could not be recovered. Available case details and earlier archives were saved; this new TXT is a partial archive.');
+ }
  // Freeze participant and reviewer access before collecting the archive.
  const closing={...t,status:'closing',locked:true};
  try{
@@ -225,14 +236,14 @@ async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string){
  await patch<Ticket>('tickets','id',t.id,{status:'closing'});
  const body=await collectTranscript(t,ch,reason);
  const closed={...t,status:'closed',locked:true,close_reason:reason,closed_at:new Date()};
- if(c.cfg.archive_category)await ch.setParent(c.cfg.archive_category,{lockPermissions:false});
+ if(c.cfg.archive_category){try{await ch.setParent(c.cfg.archive_category,{lockPermissions:false});}catch(e){if(!force)throw e;await audit(t.id,c.member.id,'Archive category move skipped','Channel already hidden; category move failed.');}}
  await sync(c,closed,p);
  await patch<Ticket>('tickets','id',t.id,{status:'closed',locked:true,close_reason:reason,closed_at:closed.closed_at});
  await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
- await audit(t.id,c.member.id,'Closed',reason);
- if(c.cfg.archive_channel){try{const ar=await privateArchiveChannel(c,c.cfg.archive_channel);await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Closed by <@'+c.member.id+'>. Management records are available through /export.'),[{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'.txt'}]),flags:v2} as any);}catch{await audit(t.id,c.member.id,'Archive channel upload failed','TXT retained in database and volume.');}}
+ await audit(t.id,c.member.id,force?'Force closed':'Closed',reason);
+ if(c.cfg.archive_channel){try{const ar=await privateArchiveChannel(c,c.cfg.archive_channel);await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Closed by <@'+c.member.id+'>. Management records are available through /archive export.'),[{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'.txt'}]),flags:v2} as any);}catch{await audit(t.id,c.member.id,'Archive channel upload failed','TXT retained in database and volume.');}}
  await client.users.send(t.owner_id,{...card(messageTemplate(c.cfg,'closed_title',{case:ticketNumber(t.id)}),escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
- return reply(i,'Ticket closed','The ticket is now hidden from participants and reviewers. TXT archive saved; management can retrieve it with /export.');
+ return reply(i,force?'Ticket force closed':'Ticket closed','The ticket is now hidden from participants and reviewers. TXT archive saved; management can retrieve it with /archive export.');
  }catch(e){const current=await ticketById(c.g.id,t.id);if(current?.status==='closing'||current?.status==='open'){await ch.setParent(p.category_id,{lockPermissions:false}).catch(()=>{});await sync(c,t,p).catch(()=>{});await patch<Ticket>('tickets','id',t.id,{status:'open'}).catch(()=>{});}throw e;}
 }
 async function reopenCase(i:any,c:Ctx,t:Ticket,p:Panel){
@@ -265,16 +276,16 @@ async function manageTicket(i:any,c:Ctx,t:Ticket,p:Panel){
  reviewerOnly(c,t,p);
  return reply(i,'Manage appeal #'+ticketNumber(t.id),'Ticket actions. Access-changing actions require management or an authorized reviewer.',[
  row(button('ticket:claim:'+t.id,t.claimed_by?'Unclaim':'Claim'),button('ticket:lock:'+t.id,t.locked?'Unlock':'Lock'),button('ticket:add:'+t.id,'Add Member'),button('ticket:remove:'+t.id,'Remove Member')),
- row(button('ticket:respond:'+t.id,'Respond'),button('ticket:rename:'+t.id,'Rename'),button('ticket:close:'+t.id,'Close',ButtonStyle.Danger)),
+ row(button('ticket:respond:'+t.id,'Respond'),button('ticket:rename:'+t.id,'Rename'),button('ticket:close:'+t.id,'Close',ButtonStyle.Danger),button('ticket:force-close:'+t.id,'Force Close',ButtonStyle.Danger,!c.manager)),
  row(button('ticket:vote-start:'+t.id,'Start Vote'),button('ticket:vote-results:'+t.id,'Vote Results'),button('ticket:export:'+t.id,'Export',ButtonStyle.Secondary,!c.manager)),
  row(button('ticket:reopen:'+t.id,'Reopen',ButtonStyle.Secondary,!c.manager),button('ticket:delete:'+t.id,'Delete',ButtonStyle.Danger,!c.manager))]);
 }
 async function ticketButton(i:any,c:Ctx,action:string,id:string){
  const {t,p}=await resolveTicket(i,c,id);reviewerOnly(c,t,p);
  if(action==='manage')return manageTicket(i,c,t,p);
- if(['add','remove','respond','rename','close','delete'].includes(action)){
- if(action==='delete')managerOnly(c);
- const f=action==='close'?{id:'value',label:'Closing reason',long:true,max:1000}:action==='delete'?{id:'value',label:'Type DELETE to confirm',max:6}:action==='respond'?{id:'value',label:'Response',long:true,max:3500}:action==='rename'?{id:'value',label:'New name',max:65}:{id:'value',label:'Discord user ID',max:25};
+ if(['add','remove','respond','rename','close','force-close','delete'].includes(action)){
+ if(action==='delete'||action==='force-close')managerOnly(c);
+ const f=action==='close'||action==='force-close'?{id:'value',label:'Closing reason',long:true,max:1000}:action==='delete'?{id:'value',label:'Type DELETE to confirm',max:6}:action==='respond'?{id:'value',label:'Response',long:true,max:3500}:action==='rename'?{id:'value',label:'New name',max:65}:{id:'value',label:'Discord user ID',max:25};
  return modal(i,'ticketform:'+action+':'+id,'Appeal '+action,[f]);
  }
  await defer(i);return ticketCommand(i,c,t,p,action==='claim'&&t.claimed_by?'unclaim':action==='lock'&&t.locked?'unlock':action);
@@ -309,7 +320,8 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  reviewerOnly(c,t,p);
  if(t.owner_id===c.member.id&&['vote','opinion','verdict'].includes(cmd))err('You cannot vote, submit a reviewer opinion or issue a verdict on your own appeal.');
  if(!checkCommandRole(c.cfg,cmd,[...c.member.roles.cache.keys()],c.manager))err('Your role is not allowed to use this action.');
- if(['reopen','export','delete','vote-end','verdict'].includes(cmd))managerOnly(c);
+ if(['reopen','export','delete','vote-end','verdict','force-close'].includes(cmd))managerOnly(c);
+ if(cmd==='manage')return manageTicket(i,c,t,p);
  if(cmd==='reopen')return reopenCase(i,c,t,p);
  if(cmd==='export')return exportCase(i,c,t);
  if(cmd==='delete'){if(value===undefined)return modal(i,'ticketform:delete:'+t.id,'Confirm ticket deletion',[{id:'value',label:'Type DELETE to confirm',max:6}]);if(value!=='DELETE')err('Deletion cancelled: confirmation did not match.');return deleteCase(i,c,t);}
@@ -323,7 +335,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  openOnly(t);
  switch(cmd){
  case 'claim':
- if(t.claimed_by)err('Already claimed. Use /unclaim or /transfer.');
+ if(t.claimed_by)err('Already claimed. Use /ticket unclaim or /ticket transfer.');
  await setTicket(c,t,p,{claimed_by:c.member.id},'Claimed');break;
  case 'unclaim':
  if(!t.claimed_by)err('No one has claimed this ticket.');
@@ -387,7 +399,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  const message={...card(messageTemplate(c.cfg,'verdict_title',{verdict:label(choice),case:ticketNumber(t.id)}),escapeText(reason),[],choice==='deny'?0xb34444:0x30975b),flags:v2};
  await (await getChannel(c.g,t)).send(message as any);
  await client.users.send(t.owner_id,message as any).catch(()=>{});break;}
- case 'close':return closeCase(i,c,t,p,value??s(i,'reason')!);
+ case 'close':case 'force-close':return closeCase(i,c,t,p,value??s(i,'reason')!,cmd==='force-close');
  default:err('Unknown action.');
  }
  return reply(i,'Action completed','Case #'+ticketNumber(t.id)+' — '+cmd+' saved.');
@@ -398,13 +410,14 @@ async function history(i:any,c:Ctx){
  if(!id&&!member)err('Provide a case ID or member.');
  const results=(await query('SELECT * FROM tickets WHERE guild_id=$1 AND ($2::bigint IS NULL OR id=$2::bigint) AND ($3::text IS NULL OR owner_id=$3) ORDER BY id DESC LIMIT 25',[c.g.id,id?idOnly(id):null,member?.id??null])).rows as Ticket[];
  const body=results.map(t=>'**#'+ticketNumber(t.id)+'** — '+t.status+' | <@'+t.owner_id+'> | '+(t.verdict?label(t.verdict):'No verdict')+' | <t:'+Math.floor(t.created_at.getTime()/1000)+':d>').join('\n')||'No cases found.';
- return reply(i,'Case history',body+'\n\nUse /export case:<ID> for saved transcripts.');
+ return reply(i,'Case history',body+'\n\nUse /archive export case:<ID> for saved transcripts.');
 }
 client.on('interactionCreate',async(i:any)=>{
  if(!i.isChatInputCommand()&&!i.isButton()&&!i.isStringSelectMenu()&&!i.isModalSubmit())return;
  try{
   // Modal-opening interactions cannot be deferred. All other slow work is acknowledged early.
-  if(i.isChatInputCommand()&&i.commandName!=='delete'||i.isModalSubmit())await defer(i);
+  const cmd=i.isChatInputCommand()?commandAction(i.commandName,i.options.getSubcommand(false)):'';
+  if(i.isChatInputCommand()&&cmd!=='delete'||i.isModalSubmit())await defer(i);
   if((i.isButton()&&i.customId.startsWith('open:'))||(i.isStringSelectMenu()&&i.customId.startsWith('open-select:'))||(i.isButton()&&i.customId.startsWith('panel-info:'))){
    const c=await context(i);const [ns,id,rid]=i.customId.split(':');const p=await getPanel(c.g.id,id);
    if(!p.active||p.message_id!==i.message.id||p.channel_id!==i.channelId)err('This panel is not currently published.');
@@ -427,14 +440,13 @@ client.on('interactionCreate',async(i:any)=>{
    if(ns==='ticketform')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i);const {t,p}=await resolveTicket(i,fresh,id);return ticketCommand(i,fresh,t,p,action,val(i,'value'));}));
    err('Unrecognized form.');
   }
-  const cmd=i.commandName;
   if(cmd==='ticket-manager')return await managerMenu(i,c);
   if(cmd==='ticket-history')return await history(i,c);
   if(cmd==='archive-attachment'){
    managerOnly(c);const t=await ticketById(c.g.id,idOnly(s(i,'case')!));if(!t)err('Case not found.');
    const file=await archivedAttachment(t!.id,s(i,'attachment')!);return await reply(i,'Private attachment','Archived attachment.',[],[file]);
   }
-  const caseId=['export','reopen','delete'].includes(cmd)?s(i,'case')??undefined:undefined;
+  const caseId=['export','reopen','delete','force-close'].includes(cmd)?s(i,'case')??undefined:undefined;
   const found=await resolveTicket(i,c,caseId);
   return await serial('config:'+c.g.id,()=>serial('ticket:'+found.t.id,async()=>{
    const current=await context(i);const fresh=await resolveTicket(i,current,found.t.id);
@@ -475,7 +487,7 @@ async function bindPrimaryOwner(){
   if(!cfg.primary_owner_id){await patch<Config>('guild_settings','guild_id',g.id,{primary_owner_id:primaryOwnerId});await query('INSERT INTO guild_audit(guild_id,actor,action,detail) VALUES($1,$2,$3,$4)',[g.id,primaryOwnerId,'Primary owner configured','Deployment-scoped owner assignment']);}
   const current={...cfg,primary_owner_id:primaryOwnerId};const c:Ctx={g,member:m,cfg:current,manager:true,tier:'owner'};
   const tickets=(await query("SELECT * FROM tickets WHERE guild_id=$1 AND status IN ('open','closed') AND channel_id IS NOT NULL",[g.id])).rows as Ticket[];
-  let failed=0;for(const t of tickets){try{await serial('ticket:'+t.id,async()=>sync(c,t,await getPanel(g.id,t.panel_id),false));}catch{failed++;}}
+  let failed=0;for(const t of tickets){try{await serial('ticket:'+t.id,async()=>sync(c,t,await getPanel(g.id,t.panel_id),false));}catch(e){failed++;console.warn('Owner ticket permission sync failed',t.id,(e as any)?.code??'unavailable');}}
   console.log('Appeal primary owner bound to guild '+g.id+'; synced '+(tickets.length-failed)+' ticket channels; '+failed+' failed.');
  });
 }
@@ -581,13 +593,13 @@ const webHandlers:DashboardContext<Ctx>={
   });
  },
  async act(c,id,action,body){
-  const supported=['claim','unclaim','transfer','add','remove','close','reopen','lock','unlock','delete','rename','priority','note','escalate','move','respond','opinion','vote-start','vote','vote-end','recuse','verdict'];
+  const supported=['claim','unclaim','transfer','add','remove','close','reopen','lock','unlock','delete','rename','priority','note','escalate','move','respond','opinion','vote-start','vote','vote-end','recuse','verdict','force-close'];
   if(!supported.includes(action))err('Unsupported ticket action.');
   const required=(key:string,max:number)=>{const v=body[key];if(typeof v!=='string'||!v.trim()||v.length>max)err('Enter a valid '+key+'.');return v.trim();};
   if(['add','remove','transfer'].includes(action))required('member',25);
   if(action==='move')required('category',25);
   if(['respond','note','opinion'].includes(action))required('message',3500);
-  if(['close','escalate','recuse','vote','verdict'].includes(action))required('reason',action==='verdict'?3000:action==='vote'?2000:1000);
+  if(['close','force-close','escalate','recuse','vote','verdict'].includes(action))required('reason',action==='verdict'?3000:action==='vote'?2000:1000);
   if(action==='rename')required('name',65);
   if(action==='priority'&&!['Low','Normal','High','Urgent'].includes(body.level))err('Invalid priority.');
   if(action==='vote'&&!choices.includes(body.choice))err('Invalid vote.');

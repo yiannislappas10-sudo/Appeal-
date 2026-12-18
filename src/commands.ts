@@ -5,12 +5,12 @@ const str=(cmd:ReturnType<typeof c>,name:string,description:string,required=true
 const user=(cmd:ReturnType<typeof c>)=>cmd.addUserOption(o=>o.setName('member').setDescription('Ticket member').setRequired(true));
 const byId=(cmd:ReturnType<typeof c>)=>str(cmd,'case','Case ID if not inside a ticket',false,20);
 const reason=(cmd:ReturnType<typeof c>)=>str(cmd,'reason','Reason for this action');
-export const commands=[
+const legacyCommands=[
  c('ticket-manager','Configure ticket openers, permissions and archives'),
  str(c('respond','Send a formatted response to the appellant'),'message','Response',true,3500),
  c('claim','Claim a ticket'),c('unclaim','Release your claim'),user(c('transfer','Transfer the ticket to another reviewer')),
  user(c('add','Grant a person access to the appeal ticket')),user(c('remove','Remove a person from the appeal ticket')),
- reason(c('close','Close and save the ticket as TXT')),byId(c('reopen','Reopen an archived ticket')),
+ reason(c('close','Close and save the ticket as TXT')),reason(c('force-close','Force close a ticket and end voting (management only)')).addStringOption(o=>o.setName('case').setDescription('Case ID if not inside a ticket').setRequired(false).setMaxLength(20)),c('manage','Open the ticket actions menu'),byId(c('reopen','Reopen an archived ticket')),
  c('lock','Lock appellant and participant messaging'),c('unlock','Restore participant messaging'),
  byId(c('export','Export TXT and management records (management only)')),byId(c('delete','Delete a closed channel, retain archive')),
  str(c('rename','Change the ticket channel name'),'name','New name',true,65),
@@ -26,3 +26,19 @@ export const commands=[
  c('verdict','Issue the final decision (management only)').addStringOption(o=>o.setName('choice').setDescription('Final decision').setRequired(true).addChoices(...choices.filter(x=>x!=='abstain').map(x=>({name:label(x),value:x})))).addStringOption(o=>o.setName('reason').setDescription('Decision and override justification').setRequired(true).setMaxLength(3000)),
  c('archive-attachment','Retrieve a saved attachment (management only)').addStringOption(o=>o.setName('case').setDescription('Case ID').setRequired(true)).addStringOption(o=>o.setName('attachment').setDescription('Attachment ID from management export').setRequired(true))
 ].map(x=>x.toJSON());
+
+const groups:Record<string,{description:string;items:Record<string,string>}>={
+ ticket:{description:'Manage appeal tickets',items:{manage:'manage',respond:'respond',claim:'claim',unclaim:'unclaim',transfer:'transfer',add:'add',remove:'remove',close:'close','force-close':'force-close',reopen:'reopen',lock:'lock',unlock:'unlock',rename:'rename',priority:'priority',note:'note',escalate:'escalate',info:'ticket-info',move:'move'}},
+ vote:{description:'Review appeals and manage voting',items:{start:'vote-start',cast:'vote',results:'vote-results',end:'vote-end',recuse:'recuse',verdict:'verdict',opinion:'opinion',opinions:'opinions'}},
+ archive:{description:'Find and manage confidential ticket archives',items:{history:'ticket-history',export:'export',delete:'delete',attachment:'archive-attachment'}}
+};
+const legacyByName=new Map(legacyCommands.map(x=>[x.name,x]));
+export const commands=[legacyByName.get('ticket-manager')!,...Object.entries(groups).map(([name,group])=>({
+ ...c(name,group.description).toJSON(),options:Object.entries(group.items).map(([sub,action])=>{
+ const old=legacyByName.get(action)!;return {type:1,name:sub,description:old.description,options:old.options||[]};
+ })
+}))];
+export function commandAction(name:string,sub?:string|null){
+ if(sub&&groups[name])return groups[name].items[sub]||'';
+ return name;
+}

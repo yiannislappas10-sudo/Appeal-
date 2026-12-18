@@ -22,16 +22,14 @@ In Permissions & Archives, assign management roles, an optional **private** arch
 
 ## Commands
 
-| Ticket | Management / deliberation |
+| Command | Actions |
 |---|---|
-| /claim, /unclaim, /transfer | /ticket-manager |
-| /respond, /add, /remove | /note, /opinion, /opinions |
-| /lock, /unlock, /rename | /vote-start, /vote, /vote-results, /vote-end |
-| /priority, /move, /escalate | /recuse, /verdict |
-| /close, /reopen, /delete | /export, /ticket-history, /archive-attachment |
-| /ticket-info | |
+| `/ticket-manager` | Configure panels, permissions and archives |
+| `/ticket` | manage, respond, claim, unclaim, transfer, add, remove, close, force-close, reopen, lock, unlock, rename, priority, note, escalate, info, move |
+| `/vote` | start, cast, results, end, recuse, verdict, opinion, opinions |
+| `/archive` | history, export, delete, attachment |
 
-The initial Components V2 ticket message updates its claim/status/priority. Channel names change with the case state. The manage button gives quick access to common actions.
+The dashboard retains all ticket actions. Force Close is management-only and requires a reason. It ends active voting; if the Discord channel is confirmed deleted, it stores a clearly labeled partial TXT archive with available case records. It never silently closes a channel the bot cannot hide due to missing permissions.
 
 ## Confidentiality and archival behavior
 

@@ -35,7 +35,13 @@ export async function collectTranscript(t:Ticket,ch:TextChannel,reason:string){
   for(const a of m.attachments.values())lines.push(await saveAttachment(t,a));
   if(m.reference?.messageId)lines.push('Reply to: '+m.reference.messageId);
  }
- const body=lines.join('\n');
+ return saveTranscript(t,lines.join('\n'));
+}
+export function missingChannelTranscript(t:Ticket,reason:string){
+ return ['APPEAL #'+ticketNumber(t.id),'PARTIAL ARCHIVE — DISCORD CHANNEL NO LONGER EXISTS','Guild: '+t.guild_id,'Appellant: '+t.owner_id,'Opened: '+t.created_at.toISOString(),'Closing reason: '+reason,'Original answer: '+t.answer,'','Discord message history could not be recovered. Previously saved archives and confidential management records remain available.'].join('\n');
+}
+export async function collectMissingChannelTranscript(t:Ticket,reason:string){return saveTranscript(t,missingChannelTranscript(t,reason));}
+async function saveTranscript(t:Ticket,body:string){
  await query('INSERT INTO transcripts(ticket_id,body) VALUES($1,$2)',[t.id,body]);
  const dir=join(root,t.guild_id,t.id);await mkdir(dir,{recursive:true});
  const path=join(dir,'appeal-'+ticketNumber(t.id)+'.txt');

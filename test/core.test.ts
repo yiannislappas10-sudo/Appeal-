@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {PermissionFlagsBits as P} from 'discord.js';
 import {tally,canReview,channelName,parseIds,cleanName} from '../src/core.js';
 import {overwrites,header,opener,card} from '../src/ui.js';
-import {commands} from '../src/commands.js';
+import {commands,commandAction} from '../src/commands.js';
 import {serial,type Ticket,type Panel} from '../src/db.js';
 const t={id:'1',guild_id:'guild',owner_id:'appellant',participants:['guest'],status:'open',claimed_by:null,locked:false,waiting:false,escalated:false,priority:'Normal',custom_name:null,answer:'test',panel_id:'1',channel_id:'channel',header_id:'header',close_reason:null,verdict:null,verdict_reason:null,created_at:new Date(),closed_at:null} satisfies Ticket;
 const p={id:'1',guild_id:'guild',title:'Appeal',description:'Open a ticket',button_label:'Open',color:1,welcome:'Welcome',question:'Reason?',category_id:'category',staff_roles:['staff'],max_open:1,cooldown:300,require_claim:false,channel_id:null,message_id:null,active:true} satisfies Panel;
@@ -27,7 +27,15 @@ test('abstentions alone never decide',()=>assert.equal(tally([{choice:'abstain'}
 test('channel naming is deterministic and sanitized',()=>{assert.equal(channelName(t),'🟢・appeal-0001');assert.equal(channelName({...t,locked:true}),'🔒・appeal-0001');assert.equal(channelName({...t,status:'closed',locked:true}),'🔴・appeal-0001');assert.equal(channelName({...t,custom_name:'HELLO _ world'}),'🟢・hello-world-0001');});
 test('IDs are validated and deduplicated',()=>{const id='123456789012345678';assert.deepEqual(parseIds(id+' <@&'+id+'>'),[id]);assert.throws(()=>parseIds('everyone'));assert.equal(cleanName('../../secret'),'_.._secret');});
 test('Components V2 opener and header have container and no allowed mentions',()=>{for(const panel of [opener(p),header(t,p),card('x','y')]){assert.equal(panel.components[0].type,17);assert.deepEqual(panel.allowedMentions.parse,[]);}});
-test('all commands unique and valid',()=>{assert.equal(new Set(commands.map(c=>c.name)).size,commands.length);assert.ok(commands.some(c=>c.name==='ticket-manager'));assert.ok(commands.some(c=>c.name==='vote-results'));});
+test('four grouped slash commands preserve every action and valid Discord subcommand options',()=>{
+ assert.deepEqual(commands.map(c=>c.name),['ticket-manager','ticket','vote','archive']);
+ const actions=commands.flatMap(c=>(c.options||[]).map(o=>commandAction(c.name,o.name)));
+ assert.equal(new Set(actions).size,actions.length);
+ for(const action of ['manage','respond','claim','unclaim','transfer','add','remove','close','force-close','reopen','lock','unlock','export','delete','rename','priority','note','escalate','ticket-info','ticket-history','move','opinion','opinions','vote-start','vote','vote-results','vote-end','recuse','verdict','archive-attachment'])assert.ok(actions.includes(action),action);
+ for(const c of commands){assert.ok((c.options||[]).length<=25);assert.equal(new Set((c.options||[]).map(o=>o.name)).size,(c.options||[]).length);}
+ assert.equal(commandAction('vote','cast'),'vote');assert.equal(commandAction('archive','delete'),'delete');assert.equal(commandAction('ticket','force-close'),'force-close');
+ const force:any=commands.find(c=>c.name==='ticket')?.options?.find(o=>o.name==='force-close');assert.equal(force.options[0].name,'reason');assert.equal(force.options[0].required,true);assert.equal(force.options[1].name,'case');assert.equal(force.options[1].required,false);
+});
 test('same-ticket mutations are serialized even after error',async()=>{const order:number[]=[];const a=serial('x',async()=>{order.push(1);await new Promise(r=>setTimeout(r,5));order.push(2);throw Error('test');});const b=serial('x',async()=>order.push(3));await assert.rejects(a);await b;assert.deepEqual(order,[1,2,3]);});
 test('delegated co-owner receives member-level ticket access except in their own appeal',()=>{
  const deputy='deputy';
@@ -38,4 +46,10 @@ test('delegated co-owner receives member-level ticket access except in their own
 test('configured primary owner has explicit access to all case channels, including own test case',()=>{
  const o=overwrites('guild','bot',{...t,status:'closed',owner_id:'primary'},p,['manager'],null,'primary').find(x=>x.id==='primary');
  assert.equal(o.type,1);assert.ok(o.allow.includes(P.ViewChannel));
+});
+
+test('missing-channel force close transcript is clearly partial and keeps original answer',async()=>{
+ const {missingChannelTranscript}=await import('../src/archive.js');
+ const text=missingChannelTranscript(t,'Channel deleted');
+ assert.match(text,/PARTIAL ARCHIVE/);assert.match(text,/could not be recovered/);assert.match(text,/Original answer: test/);assert.match(text,/Closing reason: Channel deleted/);
 });
