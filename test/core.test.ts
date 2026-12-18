@@ -53,3 +53,7 @@ test('missing-channel force close transcript is clearly partial and keeps origin
  const text=missingChannelTranscript(t,'Channel deleted');
  assert.match(text,/PARTIAL ARCHIVE/);assert.match(text,/could not be recovered/);assert.match(text,/Original answer: test/);assert.match(text,/Closing reason: Channel deleted/);
 });
+test('multiple co-owners retain independent channel access',()=>{
+ const ids=['a','b'];for(const status of ['open','closed']){const permissions=overwrites('guild','bot',{...t,status},p,['manager'],ids,'primary');for(const id of ids)assert.ok(permissions.find(x=>x.id===id).allow.includes(P.ViewChannel));}
+ const revoked=overwrites('guild','bot',t,p,['manager'],['b'],'primary');assert.equal(revoked.find(x=>x.id==='a'),undefined);
+});

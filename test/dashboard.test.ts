@@ -69,3 +69,13 @@ test('primary owner is scoped to an existing selected server and overrides lower
  assert.equal(canManageCase('owner',false,owner,owner),true);
  assert.equal(canManageCase('co-owner',true,owner,owner),false);
 });
+test('multiple co-owners preserve existing access and owner precedence',async()=>{
+ const {coOwnerIds,managementTier,canOverrideVerdict}=await import('../src/dashboard-rules.js');
+ const owner='1441030741998702592',a='1392062642453090344',b='901910875584204850';
+ const old={...cfg,co_owner_id:a};assert.deepEqual(coOwnerIds(old),[a]);
+ const next={...old,co_owner_ids:[a,b],primary_owner_id:owner};
+ for(const id of [a,b])assert.equal(managementTier(id,owner,false,[],next),'co-owner');
+ assert.equal(managementTier(owner,owner,false,[],next),'owner');
+ assert.equal(managementTier(a,owner,false,[],{...next,co_owner_ids:[b]}),'reviewer');
+ assert.equal(canOverrideVerdict(b,owner,owner,owner),false);
+});

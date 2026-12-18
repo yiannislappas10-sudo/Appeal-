@@ -36,9 +36,10 @@ export function validateSettings(v:any){
  return {manager_roles:roleIds(v.manager_roles),archive_channel:v.archive_channel?snowflake(v.archive_channel):null,archive_category:v.archive_category?snowflake(v.archive_category):null,quorum:numberField(v.quorum,'Quorum',1,1000),threshold:numberField(v.threshold,'Majority',51,100),vote_hours:numberField(v.vote_hours,'Vote duration',1,168),message_templates:templates,command_roles};
 }
 
+export function coOwnerIds(cfg:Config){return cfg.co_owner_ids??(cfg.co_owner_id?[cfg.co_owner_id]:[]);}
 export function managementTier(userId:string,ownerId:string,administrator:boolean,roles:string[],cfg:Config){
  if(userId===ownerId||userId===cfg.primary_owner_id)return 'owner';
- if(userId===cfg.co_owner_id)return 'co-owner';
+ if(coOwnerIds(cfg).includes(userId))return 'co-owner';
  if(administrator||cfg.manager_roles.some(r=>roles.includes(r)))return 'manager';
  return 'reviewer';
 }

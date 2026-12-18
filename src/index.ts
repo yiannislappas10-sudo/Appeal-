@@ -7,7 +7,7 @@ import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui
 import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices} from './core.js';
 import {commands,commandAction} from './commands.js';
 import {startDashboard,type DashboardContext} from './dashboard.js';
-import {messageTemplate,validatePanel,validateSettings,checkCommandRole,managementTier,canOverrideVerdict,snowflake,ownerGuild,canManageCase} from './dashboard-rules.js';
+import {messageTemplate,validatePanel,validateSettings,checkCommandRole,managementTier,canOverrideVerdict,snowflake,ownerGuild,canManageCase,coOwnerIds} from './dashboard-rules.js';
 import {collectTranscript,collectMissingChannelTranscript,latestTranscript,managementRecord,archivedAttachment} from './archive.js';
 
 const token=process.env.DISCORD_TOKEN;
@@ -74,9 +74,10 @@ async function roles(g:Guild,value:string,required=true){
  return ids;
 }
 async function validateCoOwner(c:Ctx,raw:unknown){if(raw===null||raw===undefined||raw==='')return null;const id=snowflake(raw);if(id===c.g.ownerId||id===c.cfg.primary_owner_id)err('The owner already has full authority.');const m=await c.g.members.fetch({user:id,force:true}).catch(()=>null);if(!m||m.user.bot)err('Co-owner must be a human member of this server.');return id;}
+async function validateCoOwners(c:Ctx,raw:unknown){if(!Array.isArray(raw)||raw.length>15)err('Select up to 15 co-owners.');const ids=[...new Set((raw as unknown[]).map(snowflake))];for(const id of ids)if(!coOwnerIds(c.cfg).includes(id))await validateCoOwner(c,id);return ids;}
 async function sync(c:Ctx,t:Ticket,p:Panel,rename=true){
  const ch=await getChannel(c.g,t);
- await ch.permissionOverwrites.set(overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles,c.cfg.co_owner_id,c.cfg.primary_owner_id),'Appeal access update');
+ await ch.permissionOverwrites.set(overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles,coOwnerIds(c.cfg),c.cfg.primary_owner_id),'Appeal access update');
  if(rename&&ch.name!==channelName(t))try{await ch.setName(channelName(t));}catch(e){console.warn('Channel name update failed',t.id);}
  if(t.header_id)try{await ch.messages.edit(t.header_id,{...header(t,p),flags:v2} as any);}catch{console.warn('Header update failed',t.id);}
  return ch;
@@ -125,7 +126,7 @@ async function managerAction(i:any,c:Ctx,action:string){
  if(action==='list')return panelList(i,c);
  if(action==='pick')return panelMenu(i,await getPanel(c.g.id,i.values[0]));
  if(action==='create')return modal(i,'form:create','Create Ticket Opener',[{id:'title',label:'Panel title',max:100},{id:'desc',label:'Panel description',long:true,max:1500},{id:'category',label:'Destination category ID',max:25},{id:'staff',label:'Staff role IDs (space separated)',max:400},{id:'question',label:'Opening question',max:200}]);
- if(action==='access')return modal(i,'form:access','Permissions and archives',[{id:'roles',label:'Management role IDs',value:c.cfg.manager_roles.join(' '),optional:true,max:400},{id:'channel',label:'Private archive channel ID (optional)',value:c.cfg.archive_channel||'',optional:true,max:25},{id:'category',label:'Archive category ID (optional)',value:c.cfg.archive_category||'',optional:true,max:25},...(c.tier==='owner'?[{id:'co_owner',label:'Co-owner user ID (optional)',value:c.cfg.co_owner_id||'',optional:true,max:25}]:[])]);
+ if(action==='access')return modal(i,'form:access','Permissions and archives',[{id:'roles',label:'Management role IDs',value:c.cfg.manager_roles.join(' '),optional:true,max:400},{id:'channel',label:'Private archive channel ID (optional)',value:c.cfg.archive_channel||'',optional:true,max:25},{id:'category',label:'Archive category ID (optional)',value:c.cfg.archive_category||'',optional:true,max:25},...(c.tier==='owner'?[{id:'co_owner',label:'Co-owner IDs (space separated)',value:coOwnerIds(c.cfg).join(' '),optional:true,max:400}]:[])]);
  if(action==='voting')return modal(i,'form:voting','Voting settings',[{id:'quorum',label:'Minimum participation',value:String(c.cfg.quorum),max:4},{id:'threshold',label:'Majority percentage (51-100)',value:String(c.cfg.threshold),max:3},{id:'hours',label:'Vote duration in hours (1-168)',value:String(c.cfg.vote_hours),max:3}]);
 }
 async function panelAction(i:any,c:Ctx,action:string,id:string){
@@ -159,15 +160,16 @@ async function forms(i:any,c:Ctx,action:string,id?:string,routeId?:string,versio
  const manager_roles=await roles(c.g,val(i,'roles'),false);
  if(JSON.stringify([...manager_roles].sort())!==JSON.stringify([...c.cfg.manager_roles].sort())&&c.tier!=='owner'&&c.tier!=='co-owner'&&!c.member.permissions.has(P.Administrator))err('Only the owner, co-owner or administrator can change management roles.');
  const archive_channel=val(i,'channel')||null,archive_category=val(i,'category')||null;
- const co_owner_id=c.tier==='owner'&&i.fields.fields.has('co_owner')?await validateCoOwner(c,val(i,'co_owner')):c.cfg.co_owner_id||null;
- const next={...c,cfg:{...c.cfg,manager_roles,archive_channel,archive_category,co_owner_id}};
+ const co_owner_ids=c.tier==='owner'&&i.fields.fields.has('co_owner')?await validateCoOwners(c,parseIds(val(i,'co_owner'))):coOwnerIds(c.cfg);
+ const next={...c,cfg:{...c.cfg,manager_roles,archive_channel,archive_category,co_owner_ids}};
  if(archive_channel)await privateArchiveChannel(next,archive_channel);
  if(archive_category)await category(c.g,archive_category);
- const changed=co_owner_id!==(c.cfg.co_owner_id||null)||JSON.stringify([...manager_roles].sort())!==JSON.stringify([...c.cfg.manager_roles].sort());
+ const ownerChanged=JSON.stringify([...co_owner_ids].sort())!==JSON.stringify([...coOwnerIds(c.cfg)].sort());
+ const changed=ownerChanged||JSON.stringify([...manager_roles].sort())!==JSON.stringify([...c.cfg.manager_roles].sort());
  const synced:{t:Ticket;p:Panel}[]=[];
  try{if(changed){const tickets=(await query("SELECT * FROM tickets WHERE guild_id=$1 AND status IN ('open','closed') AND channel_id IS NOT NULL",[c.g.id])).rows as Ticket[];
- for(const t of tickets){const p=await getPanel(c.g.id,t.panel_id);await serial('ticket:'+t.id,()=>sync(next,t,p,false));synced.push({t,p});}}
- await patch<Config>('guild_settings','guild_id',c.g.id,{manager_roles,archive_channel,archive_category,co_owner_id});}catch(e){for(const {t,p} of synced)await sync(c,t,p,false).catch(()=>{});throw e;}if(co_owner_id!==c.cfg.co_owner_id)await guildAudit(c,'Changed co-owner',co_owner_id||'Removed');return reply(i,'Settings saved','Management and archive permissions updated.');
+ for(const t of tickets){const p=await getPanel(c.g.id,t.panel_id);try{await serial('ticket:'+t.id,()=>sync(next,t,p,false));synced.push({t,p});}catch(e){if(Number((e as any)?.code)!==10003)throw e;}}}
+ await patch<Config>('guild_settings','guild_id',c.g.id,{manager_roles,archive_channel,archive_category,co_owner_ids,co_owner_id:null});}catch(e){for(const {t,p} of synced)await sync(c,t,p,false).catch(()=>{});throw e;}if(ownerChanged)await guildAudit(c,'Changed co-owners',co_owner_ids.join(' ')||'Removed');return reply(i,'Settings saved','Management and archive permissions updated.');
  }
  if(action==='voting'){
  await patch<Config>('guild_settings','guild_id',c.g.id,{quorum:int(val(i,'quorum'),1,1000),threshold:int(val(i,'threshold'),51,100),vote_hours:int(val(i,'hours'),1,168)});
@@ -205,7 +207,7 @@ async function openTicket(i:any,c:Ctx,id:string,routeId?:string,version?:string)
  if(last&&Date.now()-last.created_at.getTime()<p.cooldown*1000)err('Please wait for the ticket opening cooldown.');
  const t=(await one<Ticket>("INSERT INTO tickets(guild_id,panel_id,owner_id,answer,custom_name,route_label,route_category) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *",[c.g.id,p.id,c.member.id,answers,p.channel_prefix||'appeal',routeId?route.label:null,route.category_id]))!;
  let ch:TextChannel|undefined;try{
- ch=await c.g.channels.create({name:channelName(t),type:ChannelType.GuildText,parent:route.category_id||p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles,c.cfg.co_owner_id,c.cfg.primary_owner_id),topic:'Appeal #'+ticketNumber(t.id)+' | '+t.owner_id});
+ ch=await c.g.channels.create({name:channelName(t),type:ChannelType.GuildText,parent:route.category_id||p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),t,p,c.cfg.manager_roles,coOwnerIds(c.cfg),c.cfg.primary_owner_id),topic:'Appeal #'+ticketNumber(t.id)+' | '+t.owner_id});
  const current={...t,status:'open',channel_id:ch.id};
  const message=await ch.send({...header(current,p),flags:v2} as any);
  await patch<Ticket>('tickets','id',t.id,{channel_id:ch.id,header_id:message.id,status:'open'});await audit(t.id,c.member.id,'Opened');
@@ -251,7 +253,7 @@ async function reopenCase(i:any,c:Ctx,t:Ticket,p:Panel){
  const next={...t,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null};
  let ch=t.channel_id?await c.g.channels.fetch(t.channel_id).catch(()=>null):null;
  if(ch?.type!==ChannelType.GuildText){
-  const created=await c.g.channels.create({name:channelName(next),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),next,p,c.cfg.manager_roles,c.cfg.co_owner_id,c.cfg.primary_owner_id),topic:'Reopened appeal #'+ticketNumber(t.id)});
+  const created=await c.g.channels.create({name:channelName(next),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),next,p,c.cfg.manager_roles,coOwnerIds(c.cfg),c.cfg.primary_owner_id),topic:'Reopened appeal #'+ticketNumber(t.id)});
   try{const msg=await created.send({...header(next,p),flags:v2} as any);await patch<Ticket>('tickets','id',t.id,{channel_id:created.id,header_id:msg.id,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null});ch=created;}catch(e){await created.delete().catch(()=>{});throw e;}
  }else{
  await ch.setParent(p.category_id,{lockPermissions:false});await sync(c,next,p);
@@ -486,6 +488,21 @@ async function bindPrimaryOwner(){
   if(cfg.primary_owner_id&&cfg.primary_owner_id!==primaryOwnerId){console.warn('Appeal primary owner already set; no replacement performed.');return;}
   if(!cfg.primary_owner_id){await patch<Config>('guild_settings','guild_id',g.id,{primary_owner_id:primaryOwnerId});await query('INSERT INTO guild_audit(guild_id,actor,action,detail) VALUES($1,$2,$3,$4)',[g.id,primaryOwnerId,'Primary owner configured','Deployment-scoped owner assignment']);}
   const current={...cfg,primary_owner_id:primaryOwnerId};const c:Ctx={g,member:m,cfg:current,manager:true,tier:'owner'};
+  if(g.id==='1578770984046166078'&&primaryOwnerId==='1441030741998702592'){
+   let granted=coOwnerIds(current);
+   for(const target of ['1392062642453090344','901910875584204850']){
+    const done=await one('SELECT 1 FROM guild_audit WHERE guild_id=$1 AND action=$2 AND detail=$3 LIMIT 1',[g.id,'Requested co-owner provisioned',target]);
+    if(done)continue;
+    const member=await g.members.fetch({user:target,force:true}).catch(()=>null);
+    if(!member||member.user.bot||target===g.ownerId||target===primaryOwnerId){console.warn('Requested co-owner not granted: '+target+' is not an eligible guild member.');continue;}
+    granted=[...new Set([...granted,target])];
+    await patch<Config>('guild_settings','guild_id',g.id,{co_owner_ids:granted,co_owner_id:null});
+    await guildAudit(c,'Requested co-owner provisioned',target);
+    console.log('Requested co-owner granted: '+target);
+   }
+   c.cfg={...current,co_owner_ids:granted,co_owner_id:null};
+   console.log('Appeal co-owner count: '+granted.length);
+  }
   const tickets=(await query("SELECT * FROM tickets WHERE guild_id=$1 AND status IN ('open','closed') AND channel_id IS NOT NULL",[g.id])).rows as Ticket[];
   let failed=0;for(const t of tickets){try{await serial('ticket:'+t.id,async()=>sync(c,t,await getPanel(g.id,t.panel_id),false));}catch(e){failed++;console.warn('Owner ticket permission sync failed',t.id,(e as any)?.code??'unavailable');}}
   console.log('Appeal primary owner bound to guild '+g.id+'; synced '+(tickets.length-failed)+' ticket channels; '+failed+' failed.');
@@ -576,9 +593,10 @@ const webHandlers:DashboardContext<Ctx>={
   managerOnly(c);return serial('config:'+c.g.id,async()=>{
    const current=await webContext(c.g.id,c.member.id);if(!current?.manager)err('Management access revoked.');c=current!;
    const old=await config(c.g.id);const validated=validateSettings(body);
-   const ownerChanged=body.co_owner_id!==undefined&&body.co_owner_id!==(old.co_owner_id||null);if(ownerChanged&&c.tier!=='owner')err('Only the server owner can appoint or remove a co-owner.');
-   const co_owner_id=ownerChanged?await validateCoOwner(c,body.co_owner_id):old.co_owner_id||null;
-   const data={...validated,co_owner_id};
+   const submitted=body.co_owner_ids===undefined?coOwnerIds(old):body.co_owner_ids;
+   const ownerChanged=JSON.stringify(Array.isArray(submitted)?[...submitted].sort():submitted)!==JSON.stringify([...coOwnerIds(old)].sort());if(ownerChanged&&c.tier!=='owner')err('Only the server owner can appoint or remove co-owners.');
+   const co_owner_ids=ownerChanged?await validateCoOwners(c,submitted):coOwnerIds(old);
+   const data={...validated,co_owner_ids,co_owner_id:null};
    const roleChanged=JSON.stringify([...data.manager_roles].sort())!==JSON.stringify([...old.manager_roles].sort());
    if(roleChanged&&c.tier!=='owner'&&c.tier!=='co-owner'&&!c.member.permissions.has(P.Administrator))err('Only the owner, co-owner or administrator can change management roles.');
    await roles(c.g,data.manager_roles.join(' '),false);
@@ -587,8 +605,8 @@ const webHandlers:DashboardContext<Ctx>={
    if(data.archive_channel)await privateArchiveChannel(next,data.archive_channel);if(data.archive_category)await category(c.g,data.archive_category);
    const synced:{t:Ticket;p:Panel}[]=[];
    try{if(roleChanged||ownerChanged){const tickets=(await query("SELECT * FROM tickets WHERE guild_id=$1 AND status IN ('open','closed') AND channel_id IS NOT NULL",[c.g.id])).rows as Ticket[];
-     for(const t of tickets){const p=await getPanel(c.g.id,t.panel_id);await serial('ticket:'+t.id,()=>sync(next,t,p,false));synced.push({t,p});}}
-     const saved=await patch<Config>('guild_settings','guild_id',c.g.id,data);await guildAudit(c,'Updated server settings','Management, archives, voting, commands and messages');if(ownerChanged)await guildAudit(c,'Changed co-owner',co_owner_id||'Removed');return saved;
+     for(const t of tickets){const p=await getPanel(c.g.id,t.panel_id);try{await serial('ticket:'+t.id,()=>sync(next,t,p,false));synced.push({t,p});}catch(e){if(Number((e as any)?.code)!==10003)throw e;}}}
+     const saved=await patch<Config>('guild_settings','guild_id',c.g.id,data);await guildAudit(c,'Updated server settings','Management, archives, voting, commands and messages');if(ownerChanged)await guildAudit(c,'Changed co-owners',co_owner_ids.join(' ')||'Removed');return saved;
    }catch(e){for(const {t,p} of synced)await sync({...c,cfg:old},t,p,false).catch(()=>{});throw e;}
   });
  },
