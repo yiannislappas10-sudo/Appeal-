@@ -85,3 +85,8 @@ test('poll duration accepts minutes, hours, and days and rejects invalid or unbo
  const vote:any=commands.find(c=>c.name==='vote');assert.ok(vote.options.find((x:any)=>x.name==='start').options.some((x:any)=>x.name==='duration'));
  assert.ok(vote.options.find((x:any)=>x.name==='time').options[0].required);
 });
+test('appellant timeframe notice includes an exact localizable deadline and never discloses vote details',async()=>{
+ const {appealTimingNotice}=await import('../src/core.js');const deadline=new Date('2026-12-19T13:00:00Z'),ts=Math.floor(deadline.getTime()/1000);
+ const notice=appealTimingNotice('12',deadline);assert.match(notice.body,/appeal #0012/);assert.ok(notice.body.includes('<t:'+ts+':F>'));assert.ok(notice.body.includes('<t:'+ts+':R>'));assert.match(notice.body,/expect a response/);assert.doesNotMatch(notice.body,/vot(?:e|ing)|unban|voter/i);
+ assert.match(appealTimingNotice('12',deadline,true).title,/updated/i);
+});

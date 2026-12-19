@@ -55,3 +55,11 @@ export function pollMinutes(value:unknown,fallback?:number):number {
  if(!Number.isSafeInteger(minutes)||minutes<1||minutes>10080)throw Error('Poll duration must be between 1 minute and 7 days.');
  return minutes;
 }
+
+export function appealTimingNotice(ticketId:string,deadline:Date,updated=false){
+ const unix=Math.floor(deadline.getTime()/1000);
+ return {
+  title:updated?'Appeal response timeframe updated':'Your appeal is under review',
+  body:'Your appeal #'+ticketNumber(ticketId)+' is being reviewed. You can expect a response by **<t:'+unix+':F>** (<t:'+unix+':R>).\n\nYour ticket is temporarily unavailable while the review takes place. We will notify you if the timeframe changes.'
+ };
+}
