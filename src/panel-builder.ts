@@ -4,14 +4,19 @@ import {stringField,snowflake} from './dashboard-rules.js';
 export type Question={label:string;required:boolean;long:boolean};
 export type Route={id:string;label:string;description:string;style:number;category_id:string|null;questions:Question[];punishment_type?:PunishmentType};
 export type Extra={id:string;label:string;kind:'link'|'info';value:string;style:number};
-export type Builder={mode:'buttons'|'dropdown'|'both';routes:Route[];extras:Extra[]};
+export type Builder={mode:'buttons'|'dropdown'|'both';routes:Route[];extras:Extra[];split_bans?:boolean};
+export function groupRoutes(b:Builder):{key:string;label:string;routes:Route[]}[]{
+ const isBan=(r:Route)=>r.punishment_type==='ban'||r.punishment_type==='game-ban'||(!r.punishment_type&&/\b(?:ban|unban)\b/i.test(r.label));
+ const bans=b.routes.filter(isBan),others=b.routes.filter(r=>!isBan(r));
+ return b.split_bans&&bans.length&&others.length?[{key:'ban',label:'Ban appeals',routes:bans},{key:'other',label:'Other punishments',routes:others}]:[{key:'',label:'',routes:b.routes}];
+}
 const invalid=()=>{throw Error('Invalid panel controls.');};
 export function getBuilder(p:Panel):Builder{
  return p.builder??{mode:'buttons',routes:[{id:'default',label:p.button_label,description:'',style:1,category_id:null,questions:[{label:p.question,required:true,long:true}]}],extras:[]};
 }
 export function validateBuilder(v:any):Builder|null{
  if(v==null)return null;
- if(!['buttons','dropdown','both'].includes(v.mode)||!Array.isArray(v.routes)||!v.routes.length||v.routes.length>10||!Array.isArray(v.extras)||v.extras.length>5) return invalid();
+ if((v.split_bans!==undefined&&typeof v.split_bans!=='boolean')||!['buttons','dropdown','both'].includes(v.mode)||!Array.isArray(v.routes)||!v.routes.length||v.routes.length>10||!Array.isArray(v.extras)||v.extras.length>5) return invalid();
  const ids=new Set<string>();
  const id=(s:any)=>{if(typeof s!=='string'||!/^[-a-zA-Z0-9]{1,24}$/.test(s)||ids.has(s))return invalid();ids.add(s);return s;};
  const style=(n:any)=>{if(![1,2,3,4].includes(n))return invalid();return n;};
@@ -26,5 +31,5 @@ export function validateBuilder(v:any):Builder|null{
   if(x.kind==='link'){const u=new URL(value);if(u.protocol!=='https:'||u.username||u.password)return invalid();}
   return {id:id(x.id),label:stringField(x.label,'Button label',80),kind:x.kind,value,style:style(x.style)};
  });
- return {mode:v.mode,routes,extras};
+ return {mode:v.mode,routes,extras,...(v.split_bans!==undefined?{split_bans:v.split_bans}:{})};
 }

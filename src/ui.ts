@@ -1,4 +1,4 @@
-import {getBuilder} from './panel-builder.js';
+import {getBuilder,groupRoutes} from './panel-builder.js';
 import {ButtonStyle,MessageFlags,ComponentType,PermissionFlagsBits as P} from 'discord.js';
 import type {Panel,Ticket} from './db.js';
 import {ticketNumber,escapeText} from './core.js';
@@ -12,11 +12,17 @@ export const select=(custom_id:string,placeholder:string,options:{label:string;v
 export const card=(title:string,body:string,controls:any[]=[],color=0x5865f2)=>({components:[{type:ComponentType.Container,accent_color:color,components:[line('## '+title.slice(0,150)),sep(),line(body.slice(0,3700)),...(controls.length?[sep(),...controls]:[])]}],allowedMentions:{parse:[]}});
 export const opener=(p:Panel)=>{
  const b=getBuilder(p), controls:any[]=[];
- if(b.mode!=='dropdown'){
-  const buttons=b.routes.map(r=>button('open:'+p.id+':'+r.id,r.label,r.style));
-  for(let n=0;n<buttons.length;n+=5)controls.push(row(...buttons.slice(n,n+5)));
+ const groups=groupRoutes(b);
+ for(const [index,group] of groups.entries()){
+  if(index)controls.push(sep());
+  if(group.label)controls.push(line('**'+group.label+'**'));
+  if(b.mode!=='dropdown'){
+   const buttons=group.routes.map(r=>button('open:'+p.id+':'+r.id,r.label,r.style));
+   for(let n=0;n<buttons.length;n+=5)controls.push(row(...buttons.slice(n,n+5)));
+  }
+  if(b.mode!=='buttons')controls.push(select('open-select:'+p.id+(group.key?':'+group.key:''),group.label||'Choose a ticket type',group.routes.map(r=>({label:r.label,value:r.id,...(r.description?{description:r.description}:{})}))));
  }
- if(b.mode!=='buttons')controls.push(select('open-select:'+p.id,'Choose a ticket type',b.routes.map(r=>({label:r.label,value:r.id,...(r.description?{description:r.description}:{})}))));
+ if(groups.length>1&&b.extras.length)controls.push(sep());
  if(b.extras.length)controls.push(row(...b.extras.map(x=>x.kind==='link'?{type:ComponentType.Button,style:ButtonStyle.Link,label:x.label,url:x.value}:button('panel-info:'+p.id+':'+x.id,x.label,x.style))));
  const out=card(p.title,p.description,controls,p.color);
  if(p.image_url)out.components[0].components.splice(3,0,{type:ComponentType.MediaGallery,items:[{media:{url:p.image_url}}]} as any);

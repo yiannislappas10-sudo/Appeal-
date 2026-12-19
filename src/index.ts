@@ -1,7 +1,7 @@
 import {APPEAL_GUILD,winningAction,configuredAction,autoAppealQuorum,gameBanType,votePreset,executeSlothUnban,type AutoAction} from './auto-unban.js';
 import {savePanelImage} from './panel-image.js';
 import {createHash} from 'node:crypto';
-import {getBuilder} from './panel-builder.js';
+import {getBuilder,groupRoutes} from './panel-builder.js';
 import {Client,GatewayIntentBits,PermissionFlagsBits as P,ChannelType,MessageFlags,ButtonStyle,ModalBuilder,TextInputBuilder,TextInputStyle,ActionRowBuilder, type GuildMember,type Guild,type TextChannel} from 'discord.js';
 import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type Panel,type Ticket,type Config} from './db.js';
 import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
@@ -486,7 +486,7 @@ client.on('interactionCreate',async(i:any)=>{
    if(!p.active||p.message_id!==i.message.id||p.channel_id!==i.channelId)err('This panel is not currently published.');
    const b=getBuilder(p);
    if(ns==='panel-info'){const x=b.extras.find(x=>x.id===rid&&x.kind==='info');if(!x)return err('Button unavailable.');return reply(i,x.label,x.value);}
-   const route=b.routes.find(r=>r.id===(i.isStringSelectMenu()?i.values[0]:rid||'default'));if(!route)return err('Ticket type unavailable.');
+   const route=(i.isStringSelectMenu()&&rid?groupRoutes(b).find(g=>g.key===rid)?.routes||[]:b.routes).find(r=>r.id===(i.isStringSelectMenu()?i.values[0]:rid||'default'));if(!route)return err('Ticket type unavailable.');
    return await modal(i,'form:open:'+p.id+':'+route.id+':'+formVersion(p),route.label,route.questions.map((q,n)=>({id:'q'+n,label:q.label,long:q.long,optional:!q.required,max:500})));
   }
   const c=await context(i);

@@ -91,3 +91,19 @@ test('workflow configuration validates delays and filters decision templates',()
  assert.throws(()=>validateSettings({...cfg,workflow:{warn_hours:24,close_hours:12}}));
  assert.equal(validateSettings(cfg).workflow.inactivity,false);
 });
+test('optional ban section divider creates separate menu bars and preserves image and all routes',async()=>{
+ const {opener}=await import('../src/ui.js'),{groupRoutes}=await import('../src/panel-builder.js');
+ const routes=[{id:'one',label:'Discord ban',punishment_type:'ban',style:1,questions:[{label:'Why?',required:true,long:true}]},{id:'two',label:'Timeout',punishment_type:'timeout',style:2,questions:[{label:'Why?',required:true,long:true}]},{id:'three',label:'In-game ban',punishment_type:'game-ban',style:3,questions:[{label:'Why?',required:true,long:true}]}];
+ const validated=validatePanel({...p,builder:{mode:'both',split_bans:true,routes,extras:[]}});
+ assert.equal(validated.builder?.split_bans,true);
+ assert.deepEqual(groupRoutes(validated.builder!).map(g=>g.routes.map(r=>r.id)),[['one','three'],['two']]);
+ const components=opener({...p,...validated,id:'1',guild_id:cat,channel_id:null,message_id:null}).components[0].components as any[];
+ assert.ok(components.some(c=>c.type===12&&c.items[0].media.url===p.image_url));
+ assert.ok(components.some(c=>c.type===10&&c.content==='**Ban appeals**'));
+ assert.ok(components.some(c=>c.type===10&&c.content==='**Other punishments**'));
+ assert.ok(components.filter(c=>c.type===14).length>=3);
+ assert.deepEqual(components.flatMap(c=>c.components||[]).filter(c=>c.type===3).map(c=>[c.custom_id,c.options.map((o:any)=>o.value)]),[['open-select:1:ban',['one','three']],['open-select:1:other',['two']]]);
+ assert.equal(groupRoutes({...validated.builder!,split_bans:false}).length,1);
+ assert.equal(groupRoutes({...validated.builder!,routes:[validated.builder!.routes[0]]}).length,1);
+ assert.throws(()=>validatePanel({...p,builder:{mode:'both',split_bans:'yes',routes,extras:[]}}));
+});
