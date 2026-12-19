@@ -19,3 +19,27 @@ test('unban requests are service-signed and accept only a Discord invite',async(
  assert.equal(result.invite,'https://discord.gg/oneuse');
  await assert.rejects(executeSlothUnban(i,'test-secret',async()=>new Response(JSON.stringify({status:'ready',invite:'https://evil.example'}),{status:200})));
 });
+import {winningAction,votePreset} from '../src/auto-unban.js';
+import {validateBuilder} from '../src/panel-builder.js';
+test('typed routes accept only their own winning preset, with explicit manual opt-out',()=>{
+ const votes=[{choice:'accept'},{choice:'accept'}];
+ for(const type of ['ban','mute','timeout','jail','kick'] as const){
+  const options=votePreset(type)!;
+  assert.equal(winningAction(type,options,votes,2,51),type);
+  assert.equal(winningAction(type,options,votes,3,51),null);
+  assert.equal(winningAction(type,options,[{choice:'accept'},{choice:'deny'}],2,51),null);
+ }
+ assert.equal(winningAction('jail',{accept:'Unban',deny:'Keep ban'},votes,2,51),null);
+ assert.equal(winningAction('manual',{accept:'Unban',deny:'Keep ban'},votes,2,51),null);
+ const route={id:'a',label:'Jail appeal',style:1,questions:[{label:'Why?',required:true,long:true}],punishment_type:'jail'};
+ assert.equal(validateBuilder({mode:'both',routes:[route],extras:[]})?.routes[0].punishment_type,'jail');
+ assert.throws(()=>validateBuilder({mode:'buttons',routes:[{...route,punishment_type:'admin'}],extras:[]}));
+});
+test('non-invite action accepts signed resolution without invite',async()=>{
+ const input={sourceGuildId:APPEAL_GUILD,caseId:'1',roundId:'2',userId:'111111111111111111',action:'jail' as const};
+ const r=await executeSlothUnban(input,'test',async(_url,init)=>{
+  assert.equal(JSON.parse(String(init?.body)).action,'jail');
+  return new Response(JSON.stringify({status:'ready'}),{status:200});
+ });
+ assert.equal(r.status,'ready');
+});

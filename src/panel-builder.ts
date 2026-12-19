@@ -1,7 +1,8 @@
+import {punishmentTypes,type PunishmentType} from './auto-unban.js';
 import type {Panel} from './db.js';
 import {stringField,snowflake} from './dashboard-rules.js';
 export type Question={label:string;required:boolean;long:boolean};
-export type Route={id:string;label:string;description:string;style:number;category_id:string|null;questions:Question[]};
+export type Route={id:string;label:string;description:string;style:number;category_id:string|null;questions:Question[];punishment_type?:PunishmentType};
 export type Extra={id:string;label:string;kind:'link'|'info';value:string;style:number};
 export type Builder={mode:'buttons'|'dropdown'|'both';routes:Route[];extras:Extra[]};
 const invalid=()=>{throw Error('Invalid panel controls.');};
@@ -16,7 +17,8 @@ export function validateBuilder(v:any):Builder|null{
  const style=(n:any)=>{if(![1,2,3,4].includes(n))return invalid();return n;};
  const routes=v.routes.map((r:any):Route=>{
   if(!Array.isArray(r.questions)||r.questions.length>5||!r.questions.length)return invalid();
-  return {id:id(r.id),label:stringField(r.label,'Ticket type',80),description:stringField(r.description??'','Dropdown description',100,true),style:style(r.style),category_id:r.category_id?snowflake(r.category_id):null,questions:r.questions.map((q:any)=>{if(typeof q.required!=='boolean'||typeof q.long!=='boolean')return invalid();return {label:stringField(q.label,'Question',45),required:q.required,long:q.long};})};
+  if(r.punishment_type!==undefined&&!punishmentTypes.includes(r.punishment_type))return invalid();
+  return {...(r.punishment_type?{punishment_type:r.punishment_type}:{}),id:id(r.id),label:stringField(r.label,'Ticket type',80),description:stringField(r.description??'','Dropdown description',100,true),style:style(r.style),category_id:r.category_id?snowflake(r.category_id):null,questions:r.questions.map((q:any)=>{if(typeof q.required!=='boolean'||typeof q.long!=='boolean')return invalid();return {label:stringField(q.label,'Question',45),required:q.required,long:q.long};})};
  });
  const extras=v.extras.map((x:any):Extra=>{
   if(!['link','info'].includes(x.kind))return invalid();
