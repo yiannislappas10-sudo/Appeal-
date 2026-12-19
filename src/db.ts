@@ -35,6 +35,9 @@ export async function init(){
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_attempted_at timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_uploaded_at timestamptz;
  ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS vote_round_id bigint REFERENCES rounds(id);
+ ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS final_archive_requested boolean NOT NULL DEFAULT false;
+ ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS final_archive_uploaded_at timestamptz;
+ ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS final_archive_attempted_at timestamptz;
  CREATE UNIQUE INDEX IF NOT EXISTS one_vote_transcript ON transcripts(vote_round_id);
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS reminded_for timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS overdue_notified_at timestamptz;

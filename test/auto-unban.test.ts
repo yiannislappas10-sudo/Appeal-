@@ -43,3 +43,17 @@ test('non-invite action accepts signed resolution without invite',async()=>{
  });
  assert.equal(r.status,'ready');
 });
+import {autoAppealQuorum,configuredAction} from '../src/auto-unban.js';
+test('one authorized affirmative vote suffices for automatic appeals, ties and manual votes stay manual',()=>{
+ for(const type of ['ban','mute','timeout','jail','kick'] as const){
+  const options=votePreset(type)!;
+  const quorum=autoAppealQuorum(type,options,2,APPEAL_GUILD);
+  assert.equal(quorum,1);
+  assert.equal(winningAction(type,options,[{choice:'accept'}],quorum,51),type);
+  assert.equal(winningAction(type,options,[{choice:'accept'},{choice:'deny'}],quorum,51),null);
+  assert.equal(winningAction(type,options,[],quorum,51),null);
+ }
+ assert.equal(autoAppealQuorum('manual',{accept:'Yes',deny:'No'},2,APPEAL_GUILD),2);
+ assert.equal(autoAppealQuorum('ban',votePreset('ban')!,2,'another-guild'),2);
+ assert.equal(configuredAction(null,{accept:'Unban',deny:'Keep ban'}),'ban');
+});

@@ -9,10 +9,16 @@ export type PunishmentType=typeof punishmentTypes[number];
 export type AutoAction=Exclude<PunishmentType,'manual'>;
 export const presets:Record<AutoAction,{accept:string;deny:string}>={ban:{accept:'Unban',deny:'Keep ban'},mute:{accept:'Unmute',deny:'Keep mute'},timeout:{accept:'Remove timeout',deny:'Keep timeout'},jail:{accept:'Unjail',deny:'Keep jail'},kick:{accept:'Allow rejoin',deny:'Deny rejoin'}};
 export function votePreset(type?:PunishmentType|null){return type&&type!=='manual'?presets[type]:undefined;}
-export function winningAction(type:PunishmentType|null|undefined,options:PollOptions|null,votes:{choice:string}[],quorum:number,threshold:number):AutoAction|null{
- if(!type)return winningUnban(options,votes,quorum,threshold)?'ban':null;
+export function configuredAction(type:PunishmentType|null|undefined,options:PollOptions|null):AutoAction|null{
+ if(!type)return options?.accept&&/^unban(?:\s+(?:member|user|appellant|him|her|them))?$/i.test(options.accept.trim())?'ban':null;
  const preset=votePreset(type);
- return type!=='manual'&&preset&&options?.accept===preset.accept&&options?.deny===preset.deny&&tally(votes,quorum,threshold).recommendation==='accept'?type:null;
+ return type!=='manual'&&preset&&options?.accept===preset.accept&&options?.deny===preset.deny?type:null;
+}
+export function winningAction(type:PunishmentType|null|undefined,options:PollOptions|null,votes:{choice:string}[],quorum:number,threshold:number):AutoAction|null{
+ return tally(votes,quorum,threshold).recommendation==='accept'?configuredAction(type,options):null;
+}
+export function autoAppealQuorum(type:PunishmentType|null|undefined,options:PollOptions|null,configured:number,guildId:string){
+ return guildId===APPEAL_GUILD&&configuredAction(type,options)?1:configured;
 }
 export async function executeSlothUnban(input:{sourceGuildId:string;caseId:string;roundId:string;userId:string;action?:AutoAction},secret:string,fetcher:typeof fetch=fetch){
  if(!secret||input.sourceGuildId!==APPEAL_GUILD)throw Error('Automatic unban is not configured for this server.');

@@ -10,7 +10,7 @@ const legacyCommands=[
  str(c('respond','Send a formatted response to the appellant'),'message','Response',true,3500),
  c('claim','Claim a ticket'),c('unclaim','Release your claim'),user(c('transfer','Transfer the ticket to another reviewer')),
  user(c('add','Grant a person access to the appeal ticket')),user(c('remove','Remove a person from the appeal ticket')),
- reason(c('close','Close and save the ticket as TXT')),reason(c('force-close','Force close a ticket and end voting (management only)')).addStringOption(o=>o.setName('case').setDescription('Case ID if not inside a ticket').setRequired(false).setMaxLength(20)),c('manage','Open the ticket actions menu'),byId(c('reopen','Reopen an archived ticket')),
+ reason(c('close','Close and save the ticket as TXT')),reason(c('force-close','Force close a ticket and end voting (primary owner only)')).addStringOption(o=>o.setName('case').setDescription('Case ID if not inside a ticket').setRequired(false).setMaxLength(20)),c('manage','Open the ticket actions menu'),byId(c('reopen','Reopen an archived ticket')),
  c('lock','Lock appellant and participant messaging'),c('unlock','Restore participant messaging'),
  byId(c('export','Export ticket conversation TXT (management only)')),byId(c('delete','Delete a closed channel, retain archive')),
  str(c('rename','Change the ticket channel name'),'name','New name',true,65),

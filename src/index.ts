@@ -1,4 +1,4 @@
-import {APPEAL_GUILD,winningAction,votePreset,executeSlothUnban,type AutoAction} from './auto-unban.js';
+import {APPEAL_GUILD,winningAction,configuredAction,autoAppealQuorum,votePreset,executeSlothUnban,type AutoAction} from './auto-unban.js';
 import {savePanelImage} from './panel-image.js';
 import {createHash} from 'node:crypto';
 import {getBuilder} from './panel-builder.js';
@@ -50,6 +50,8 @@ async function context(i:any){
  return {g,member,cfg,manager,tier};
 }
 type Ctx=Awaited<ReturnType<typeof context>>;
+const canForceClose=(c:Ctx)=>c.manager&&c.member.id===primaryOwnerId;
+const forceCloseOnly=(c:Ctx)=>{if(!canForceClose(c))err('Only the primary owner can force close a ticket.');};
 const managerOnly=(c:Ctx)=>{if(!c.manager)err('Management permission is required.');};
 const reviewer=(c:Ctx,t:Ticket,p:Panel)=>!(t.voting&&(t.owner_id===c.member.id||t.participants.includes(c.member.id)))&&canManageCase(c.tier,canReview(c.manager,[...c.member.roles.cache.keys()],p.staff_roles,c.member.id,t.owner_id),c.member.id,t.owner_id);
 const reviewerOnly=(c:Ctx,t:Ticket,p:Panel)=>{if(!reviewer(c,t,p)||(!c.manager&&t.status!=='open'))err('You are not an authorized reviewer for this case.');};
@@ -217,21 +219,21 @@ async function openTicket(i:any,c:Ctx,id:string,routeId?:string,version?:string)
  }catch(e){if(ch)await ch.delete('Failed ticket initialization').catch(()=>{});await query("UPDATE tickets SET status='failed' WHERE id=$1",[t.id]);throw e;}
  });
 }
-async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string,force=false){
- openOnly(t);reviewerOnly(c,t,p);if(force)managerOnly(c);
+async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string,force=false,notify=true){
+ openOnly(t);reviewerOnly(c,t,p);if(force)forceCloseOnly(c);
  const active=await one('SELECT 1 FROM rounds WHERE ticket_id=$1 AND status=\'open\' AND deadline>now()',[t.id]);
  if(active&&!force)err('Stop the active vote before closing, or use Force Close.');
- const poll=await currentRound(t);if(poll&&(poll.status==='open'||t.voting)){await stopPoll(c,t,p,poll,false);t={...t,voting:false};}
+ const poll=await currentRound(t);if(poll&&!force&&notify){if(await one("SELECT 1 FROM rounds WHERE id=$1 AND auto_unban_state IN ('pending','unbanned')",[poll.id]))err('Automatic appeal resolution is processing. The bot will close this ticket.');if(await queueAutoUnban(t,poll)){await requestVoteArchive(poll);await stopPoll(c,t,p,poll);err('Automatic appeal resolution is processing. The bot will close this ticket.');}}if(poll&&(poll.status==='open'||t.voting)){await stopPoll(c,t,p,poll,false);t={...t,voting:false};}
  // Only treat a genuinely deleted channel as missing; permission errors must not leave a live channel exposed.
  let ch:TextChannel|null=null;
  if(t.channel_id){try{ch=await getChannel(c.g,t,force);}catch(e){if(!force||Number((e as any)?.code)!==10003)throw e;}}
  if(!ch&&!force)err('Ticket channel is unavailable. Use Force Close to preserve the available case records.');
  if(!ch){
-  await collectMissingChannelTranscript(t,reason);
+  await collectMissingChannelTranscript(t,reason);await queueFinalArchive(t.id);
   await patch<Ticket>('tickets','id',t.id,{status:'closed',locked:true,channel_id:null,header_id:null,close_reason:reason,closed_at:new Date()});
   await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
   await audit(t.id,c.member.id,'Force closed (missing channel)',reason);
-  await client.users.send(t.owner_id,{...card(messageTemplate(c.cfg,'closed_title',{case:ticketNumber(t.id)}),escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
+  if(notify)await client.users.send(t.owner_id,{...card(messageTemplate(c.cfg,'closed_title',{case:ticketNumber(t.id)}),escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
   return reply(i,'Ticket force closed','The deleted Discord channel could not be recovered. Available case details and earlier archives were saved; this new TXT is a partial archive.');
  }
  // Freeze participant and reviewer access before collecting the archive.
@@ -239,16 +241,16 @@ async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string,force=false)
  try{
  await sync(c,closing,p,false);
  await patch<Ticket>('tickets','id',t.id,{status:'closing'});
- const body=await collectTranscript(t,ch,reason);
+ await collectTranscript(t,ch,reason);await queueFinalArchive(t.id);
  const closed={...t,status:'closed',locked:true,close_reason:reason,closed_at:new Date()};
- if(c.cfg.archive_category){try{await ch.setParent(c.cfg.archive_category,{lockPermissions:false});}catch(e){if(!force)throw e;await audit(t.id,c.member.id,'Archive category move skipped','Channel already hidden; category move failed.');}}
+ if(c.cfg.archive_category){try{await ch.setParent(c.cfg.archive_category,{lockPermissions:false});}catch(e){if(!force&&notify)throw e;await audit(t.id,c.member.id,'Archive category move skipped','Channel already hidden; category move failed.');}}
  await sync(c,closed,p);
  await patch<Ticket>('tickets','id',t.id,{status:'closed',locked:true,close_reason:reason,closed_at:closed.closed_at});
  await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
  await audit(t.id,c.member.id,force?'Force closed':'Closed',reason);
- if(c.cfg.archive_channel){try{const ar=await privateArchiveChannel(c,c.cfg.archive_channel);await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Closed by <@'+c.member.id+'>. Ticket conversation attached.'),[{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'.txt'}]),flags:v2} as any);}catch{await audit(t.id,c.member.id,'Archive channel upload failed','TXT retained in database and volume.');}}
- await client.users.send(t.owner_id,{...card(messageTemplate(c.cfg,'closed_title',{case:ticketNumber(t.id)}),escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
- return reply(i,force?'Ticket force closed':'Ticket closed','The ticket is now hidden from participants and reviewers. TXT archive saved; management can retrieve it with /archive export.');
+ // The final transcript upload is retried by the durable archive sweep.
+ if(notify)await client.users.send(t.owner_id,{...card(messageTemplate(c.cfg,'closed_title',{case:ticketNumber(t.id)}),escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
+ return reply(i,force?'Ticket force closed':'Ticket closed','The ticket is hidden. Conversation TXT saved and queued for the configured archive channel.');
  }catch(e){const current=await ticketById(c.g.id,t.id);if(current?.status==='closing'||current?.status==='open'){await ch.setParent(p.category_id,{lockPermissions:false}).catch(()=>{});await sync(c,t,p).catch(()=>{});await patch<Ticket>('tickets','id',t.id,{status:'open'}).catch(()=>{});}throw e;}
 }
 async function reopenCase(i:any,c:Ctx,t:Ticket,p:Panel){
@@ -274,7 +276,7 @@ async function currentRound(t:Ticket){return one<Round>('SELECT * FROM rounds WH
 const pollLabel=(r:Round,k:string)=>displayedPollOptions(r.options)[k as Choice]||label(k);
 async function pollPayload(t:Ticket,r:Round){
  const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[],result=tally(votes,r.quorum,r.threshold),options=Object.entries(displayedPollOptions(r.options));
- return card('Vote #'+r.id,escapeText(r.question||'Should this appeal be accepted?')+'\n\n'+options.map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice]).join('\n')+'\n\n'+result.total+' vote'+(result.total===1?'':'s')+' · Ends <t:'+Math.floor(r.deadline.getTime()/1000)+':R>',[row(...options.map(([k,v])=>button('poll:'+k+':'+t.id+':'+r.id,v,k==='accept'?ButtonStyle.Success:k==='deny'?ButtonStyle.Danger:ButtonStyle.Secondary))),row(button('poll:time:'+t.id+':'+r.id,'Edit time'),button('poll:stop:'+t.id+':'+r.id,'Stop vote'))]);
+ return card('Vote #'+r.id,escapeText(r.question||'Should this appeal be accepted?')+'\n\n'+options.map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice]).join('\n')+'\n\n'+result.total+' vote'+(result.total===1?'':'s')+' · Minimum '+r.quorum+' · Ends <t:'+Math.floor(r.deadline.getTime()/1000)+':R>',[row(...options.map(([k,v])=>button('poll:'+k+':'+t.id+':'+r.id,v,k==='accept'?ButtonStyle.Success:k==='deny'?ButtonStyle.Danger:ButtonStyle.Secondary))),row(button('poll:time:'+t.id+':'+r.id,'Edit time'),button('poll:stop:'+t.id+':'+r.id,'Stop vote'))]);
 }
 async function refreshPoll(c:Ctx,t:Ticket,r:Round){if(!r.message_id)return false;try{const ch=await getChannel(c.g,t);await ch.messages.edit(r.message_id,{...await pollPayload(t,r),flags:v2} as any);return true;}catch{console.warn('Poll refresh failed',r.id);return false;}}
 async function removePoll(c:Ctx,t:Ticket,r:Round){
@@ -314,10 +316,10 @@ async function startPoll(i:any,c:Ctx,t:Ticket,p:Panel){
  const prev=await currentRound(t);if(prev?.status==='open'&&prev.deadline.getTime()>Date.now())err('A vote is already open.');
  if(prev&&(prev.status==='open'||t.voting)){const auto=await queueAutoUnban(t,prev);if(prev.deadline.getTime()<=Date.now())await requestVoteArchive(prev);await stopPoll(c,t,p,prev);if(auto)err('This completed vote approved an automatic resolution. Wait for the result.');t=(await ticketById(c.g.id,t.id))!;}
  if(prev&&await one("SELECT 1 FROM rounds WHERE id=$1 AND auto_unban_state IN ('pending','unbanned')",[prev.id]))err('Automatic resolution is being processed. Wait for completion or issue a management verdict.');
- const form=pollOptions({question:s(i,'question'),accept:s(i,'accept'),deny:s(i,'deny'),reduce:s(i,'reduce')});const preset=votePreset(t.punishment_type);if(preset&&(form.options.accept!==preset.accept||form.options.deny!==preset.deny))err('Use the configured vote options: '+preset.accept+' / '+preset.deny+'.');const minutes=pollMinutes(s(i,'duration'),c.cfg.vote_hours*60);
+ const preset=votePreset(t.punishment_type),defaults=preset||(!t.punishment_type?{accept:'Unban',deny:'Keep ban'}:undefined);const form=pollOptions({question:s(i,'question'),accept:s(i,'accept')||defaults?.accept,deny:s(i,'deny')||defaults?.deny,reduce:s(i,'reduce')});if(preset&&(form.options.accept!==preset.accept||form.options.deny!==preset.deny))err('Use the configured vote options: '+preset.accept+' / '+preset.deny+'.');const minutes=pollMinutes(s(i,'duration'),c.cfg.vote_hours*60);
  for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}
  if(m?.permissions.has(P.Administrator)||id===c.g.ownerId)err('Discord administrators cannot be hidden from this ticket. Remove administrator access or the added guest before starting a confidential poll.');}
- const r=(await one<Round>("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold,question,options) VALUES($1,$2,now()+($3::int * interval '1 minute'),$4,$5,$6,$7) RETURNING *",[t.id,c.member.id,minutes,c.cfg.quorum,c.cfg.threshold,form.question,form.options]))!;
+ const r=(await one<Round>("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold,question,options) VALUES($1,$2,now()+($3::int * interval '1 minute'),$4,$5,$6,$7) RETURNING *",[t.id,c.member.id,minutes,autoAppealQuorum(t.punishment_type,form.options,c.cfg.quorum,t.guild_id),c.cfg.threshold,form.question,form.options]))!;
  const hidden={...t,voting:true};await patch<Ticket>('tickets','id',t.id,{voting:true});
  try{await sync(c,hidden,p);const ch=await getChannel(c.g,hidden,true);for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}if(m&&ch.permissionsFor(m)?.has(P.ViewChannel))err('Cannot hide this channel from a participant. Poll was not published.');}const msg=await ch.send({...await pollPayload(t,r),flags:v2} as any);r.message_id=msg.id;await query('UPDATE rounds SET message_id=$2 WHERE id=$1',[r.id,msg.id]);}
  catch(e){await stopPoll(c,hidden,p,r).catch(()=>console.warn('Poll rollback needs retry',r.id));throw e;}
@@ -329,7 +331,7 @@ async function manageTicket(i:any,c:Ctx,t:Ticket,p:Panel){
  reviewerOnly(c,t,p);
  return reply(i,'Manage appeal #'+ticketNumber(t.id),'Ticket actions. Access-changing actions require management or an authorized reviewer.',[
  row(button('ticket:claim:'+t.id,t.claimed_by?'Unclaim':'Claim'),button('ticket:lock:'+t.id,t.locked?'Unlock':'Lock'),button('ticket:add:'+t.id,'Add Member'),button('ticket:remove:'+t.id,'Remove Member')),
- row(button('ticket:respond:'+t.id,'Respond'),button('ticket:rename:'+t.id,'Rename'),button('ticket:close:'+t.id,'Close',ButtonStyle.Danger),button('ticket:force-close:'+t.id,'Force Close',ButtonStyle.Danger,!c.manager)),
+ row(button('ticket:respond:'+t.id,'Respond'),button('ticket:rename:'+t.id,'Rename'),...(canForceClose(c)?[button('ticket:force-close:'+t.id,'Force Close',ButtonStyle.Danger)]:[])),
  row(button('ticket:vote-start:'+t.id,'Start Vote'),button('ticket:vote-end:'+t.id,'Stop Vote'),button('ticket:vote-results:'+t.id,'Vote Results'),button('ticket:export:'+t.id,'Export',ButtonStyle.Secondary,!c.manager)),
  row(button('ticket:reopen:'+t.id,'Reopen',ButtonStyle.Secondary,!c.manager),button('ticket:delete:'+t.id,'Delete',ButtonStyle.Danger,!c.manager))]);
 }
@@ -338,7 +340,7 @@ async function ticketButton(i:any,c:Ctx,action:string,id:string){
  if(action==='manage')return manageTicket(i,c,t,p);
  if(action==='vote-start'){const prev=await currentRound(t),preset=votePreset(t.punishment_type);return modal(i,'pollform:start:'+id,'Start vote',[{id:'question',label:'Poll question',value:prev?.question||'Should this appeal be accepted?',max:200},{id:'accept',label:'Option 1 (accept)',value:preset?.accept||prev?.options?.accept||(t.punishment_type==='manual'?'Accept appeal':'Unban'),max:60},{id:'deny',label:'Option 2 (deny)',value:preset?.deny||prev?.options?.deny||(t.punishment_type==='manual'?'Deny appeal':'Keep ban'),max:60},{id:'reduce',label:'Option 3 (optional)',value:prev?.options?.reduce||'',optional:true,max:60},{id:'duration',label:'Duration (e.g. 30m, 2h, 1d)',value:c.cfg.vote_hours+'h',max:60}]);}
  if(['add','remove','respond','rename','close','force-close','delete'].includes(action)){
- if(action==='delete'||action==='force-close')managerOnly(c);
+ if(action==='delete')managerOnly(c);if(action==='force-close')forceCloseOnly(c);
  const f=action==='close'||action==='force-close'?{id:'value',label:'Closing reason',long:true,max:1000}:action==='delete'?{id:'value',label:'Type DELETE to confirm',max:6}:action==='respond'?{id:'value',label:'Response',long:true,max:3500}:action==='rename'?{id:'value',label:'New name',max:65}:{id:'value',label:'Discord user ID',max:25};
  return modal(i,'ticketform:'+action+':'+id,'Appeal '+action,[f]);
  }
@@ -374,7 +376,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  reviewerOnly(c,t,p);
  if(t.owner_id===c.member.id&&['vote','opinion','verdict'].includes(cmd))err('You cannot vote, submit a reviewer opinion or issue a verdict on your own appeal.');
  if(!checkCommandRole(c.cfg,cmd,[...c.member.roles.cache.keys()],c.manager))err('Your role is not allowed to use this action.');
- if(['reopen','export','delete','verdict','force-close'].includes(cmd))managerOnly(c);
+ if(['reopen','export','delete','verdict'].includes(cmd))managerOnly(c);if(cmd==='force-close')forceCloseOnly(c);
  if(cmd==='manage')return manageTicket(i,c,t,p);
  if(cmd==='reopen')return reopenCase(i,c,t,p);
  if(cmd==='export')return exportCase(i,c,t);
@@ -442,7 +444,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  case 'vote-end':{
  const r=await currentRound(t);if(!r||(r.status!=='open'&&!t.voting))err('No open vote.');
  if(!c.manager&&r!.started_by!==c.member.id)err('Only management or the person who started the vote can stop it.');
- await requestVoteArchive(r!);await stopPoll(c,t,p,r!);await audit(t.id,c.member.id,'Stopped voting','Vote #'+r!.id);const delivered=await notifyReviewEnded(t);return reply(i,'Vote stopped','The poll was removed. Participant access was restored. The private TXT archive will be saved and uploaded to the configured archive channel. Start another vote anytime.'+(delivered?'':' The appellant could not receive the review-completed DM.'));}
+ const auto=await queueAutoUnban(t,r!);await requestVoteArchive(r!);await stopPoll(c,t,p,r!);await audit(t.id,c.member.id,'Stopped voting','Vote #'+r!.id);if(auto)return reply(i,'Vote completed','Automatic appeal resolution is processing. The ticket will close and be archived.');const delivered=await notifyReviewEnded(t);return reply(i,'Vote stopped','The poll was removed. Participant access was restored. The private TXT archive will be saved and uploaded to the configured archive channel. Start another vote anytime.'+(delivered?'':' The appellant could not receive the review-completed DM.'));}
  case 'recuse':{
  await query('INSERT INTO recusals(ticket_id,actor,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[t.id,c.member.id,s(i,'reason')]);
  const r=await currentRound(t);if(r?.status==='open'&&r.deadline.getTime()>Date.now()){await query('DELETE FROM votes WHERE round_id=$1 AND actor=$2',[r.id,c.member.id]);await refreshPoll(c,t,r);}
@@ -577,31 +579,50 @@ async function requestVoteArchive(r:Round){
  if(r.question&&r.message_id)await query('UPDATE rounds SET archive_requested_at=COALESCE(archive_requested_at,now()) WHERE id=$1',[r.id]);
 }
 async function queueAutoUnban(t:Ticket,r:Round){
- if(t.guild_id!==APPEAL_GUILD||t.verdict||r.status!=='open'||!r.message_id||r.deadline.getTime()>Date.now())return false;
+ if(t.guild_id!==APPEAL_GUILD||t.verdict||r.deadline.getTime()>Date.now()||r.status!=='open'||!r.message_id)return false;
  const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[];
- const action=winningAction(t.punishment_type,r.options,votes,r.quorum,r.threshold);if(!action)return false;
- await query("UPDATE rounds SET auto_unban_state=COALESCE(auto_unban_state,'pending'),auto_action=COALESCE(auto_action,$2) WHERE id=$1",[r.id,action]);
+ const action=winningAction(t.punishment_type,r.options,votes,autoAppealQuorum(t.punishment_type,r.options,r.quorum,t.guild_id),r.threshold);if(!action)return false;
+ await query("UPDATE rounds SET auto_unban_state=COALESCE(auto_unban_state,'pending'),auto_action=COALESCE(auto_action,$2),quorum=1 WHERE id=$1",[r.id,action]);
  return true;
 }
 async function sweepVotes(){if(sweepingVotes)return;sweepingVotes=true;try{
  const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN LATERAL (SELECT status,deadline,message_id,question FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.status='open' AND (r.status='open' AND (r.deadline<=now() OR (r.question IS NOT NULL AND r.message_id IS NULL)) OR (t.voting AND r.status<>'open')) LIMIT 100")).rows;
  for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);const auto=await queueAutoUnban(t,r);if(r.deadline.getTime()<=Date.now())await requestVoteArchive(r);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);if(!auto&&r.message_id&&r.deadline.getTime()<=Date.now())await notifyReviewEnded(t);}));}catch(e){console.warn('Vote recovery failed',x.id);}
  }finally{sweepingVotes=false;}}
+async function recoverCompletedVotes(){
+ const rows=(await query("SELECT t.id,t.guild_id,r.id AS round_id FROM tickets t JOIN LATERAL (SELECT * FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.guild_id=$1 AND t.status='open' AND t.verdict IS NULL AND NOT t.voting AND r.status='ended' AND r.ended_at>=r.deadline AND r.archive_requested_at IS NOT NULL AND r.auto_unban_state IS NULL AND r.deadline>now()-interval '1 day' LIMIT 50",[APPEAL_GUILD])).rows;
+ for(const x of rows)await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{
+  const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open'||t.verdict||t.voting)return;
+  const r=await one<Round&{auto_unban_state:string|null;archive_requested_at:Date|null;ended_at:Date|null}>('SELECT * FROM rounds WHERE ticket_id=$1 ORDER BY id DESC LIMIT 1',[t.id]);
+  if(!r||r.id!==x.round_id||r.status!=='ended'||r.auto_unban_state||!r.archive_requested_at||!r.ended_at||r.ended_at<r.deadline)return;
+  const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[];
+  const action=winningAction(t.punishment_type,r.options,votes,1,r.threshold);if(!action)return;
+  await query("UPDATE rounds SET auto_unban_state='pending',auto_action=$2,quorum=1 WHERE id=$1 AND auto_unban_state IS NULL",[r.id,action]);await audit(t.id,botId(),'Recovered completed automatic appeal','Round #'+r.id);
+ }));
+}
 let sweepingAutoUnban=false;
 async function sweepAutoUnbans(){
  if(sweepingAutoUnban)return;sweepingAutoUnban=true;
  try{
- const rows=(await query("SELECT r.id round_id,t.id,t.guild_id FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE r.status='ended' AND r.auto_unban_state IN ('pending','unbanned') AND (r.auto_unban_attempted_at IS NULL OR r.auto_unban_attempted_at<now()-interval '1 minute') ORDER BY r.id LIMIT 30")).rows;
+ await recoverCompletedVotes();
+ const rows=(await query("SELECT r.id round_id,t.id,t.guild_id FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE r.status='ended' AND (r.auto_unban_state IN ('pending','unbanned') OR (r.auto_unban_state='delivered' AND t.status='open')) AND (r.auto_unban_attempted_at IS NULL OR r.auto_unban_attempted_at<now()-interval '1 minute') ORDER BY r.id LIMIT 30")).rows;
  for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{
   const t=await ticketById(x.guild_id,x.id),g=client.guilds.cache.get(x.guild_id);if(!t||!g||t.guild_id!==APPEAL_GUILD)return;
   const r=await one<Round&{auto_unban_state:string}>("SELECT * FROM rounds WHERE id=$1 AND ticket_id=$2",[x.round_id,t.id]);
-  if(!r||!['pending','unbanned'].includes(r.auto_unban_state))return;
+  if(!r||!['pending','unbanned','delivered'].includes(r.auto_unban_state))return;
   const latest=await currentRound(t);
   if(latest?.id!==r.id||(r.auto_unban_state==='pending'&&(t.status!=='open'||t.verdict&&t.verdict!=='accept'))){
    await query("UPDATE rounds SET auto_unban_state='cancelled' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Automatic resolution cancelled','A subsequent round or management decision superseded the vote.');return;
   }
   await query('UPDATE rounds SET auto_unban_attempted_at=now() WHERE id=$1',[r.id]);
-  const action=r.auto_action||'ban';const result=await executeSlothUnban({sourceGuildId:t.guild_id,caseId:t.id,roundId:r.id,userId:t.owner_id,action},process.env.CONTROL_PANEL_BRIDGE_SECRET||'');
+  const action=r.auto_action||'ban';
+  const finishClose=async()=>{
+   const fresh=await ticketById(g.id,t.id);if(!fresh||fresh.status!=='open'||fresh.verdict!=='accept')return;
+   const cfg=await config(g.id),p=await getPanel(g.id,t.panel_id),c:Ctx={g,member:await g.members.fetchMe(),cfg,manager:true,tier:'owner'};
+   await closeCase({reply:async()=>{},editReply:async()=>{},deferred:true},c,fresh,p,'Appeal accepted. Sloth resolved the '+action+' appeal.',false,false);
+  };
+  if(r.auto_unban_state==='delivered'){await finishClose();return;}
+  const result=await executeSlothUnban({sourceGuildId:t.guild_id,caseId:t.id,roundId:r.id,userId:t.owner_id,action},process.env.CONTROL_PANEL_BRIDGE_SECRET||'');
   if(['not_banned','ban_changed','not_active','punishment_changed'].includes(result.status)){
    await query("UPDATE rounds SET auto_unban_state='review' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Automatic resolution requires review','Sloth returned '+result.status+' for '+action+'. No further action taken.');return;
   }
@@ -609,25 +630,37 @@ async function sweepAutoUnbans(){
    if(!t.verdict)await patch<Ticket>('tickets','id',t.id,{verdict:'accept',verdict_reason:'Automatic '+action+' appeal approved by vote #'+r.id,verdict_by:botId()});
    await query("UPDATE rounds SET auto_unban_state='unbanned' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Automatic resolution confirmed','Sloth resolved the '+action+' appeal for vote #'+r.id);
   }
-  if(result.status==='unbanned_no_invite'||result.status==='released_no_invite'){await audit(t.id,botId(),'Invite pending','Sloth removed the ban but could not create an invite. Check Create Invite permission.');return;}
+  if(result.status==='unbanned_no_invite'||result.status==='released_no_invite'){await audit(t.id,botId(),'Invite pending','Sloth resolved the punishment but could not create an invite. Check Create Invite permission.');await finishClose();return;}
   if(t.verdict&&t.verdict!=='accept'){await query("UPDATE rounds SET auto_unban_state='review' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Invite withheld','Management changed the verdict after unban.');return;}
   const message={ban:'Your ban in the main server has been removed.',mute:'Your mute in the main server has been lifted.',timeout:'Your timeout in the main server has been removed.',jail:'You have been released from jail in the main server.',kick:'You have been approved to rejoin the main server.'}[action];
   const invite=result.invite?'\n\nYou can rejoin using this single-use invitation (expires in 24 hours):\n'+result.invite:'';
   try{await client.users.send(t.owner_id,{...card('Appeal accepted','Your appeal #'+ticketNumber(t.id)+' was accepted. '+message+invite),flags:v2,nonce:'unban-'+r.id,enforceNonce:true} as any);}
-  catch{await audit(t.id,botId(),'Appeal decision DM failed','The member may have DMs closed; delivery will retry.');return;}
+  catch{await audit(t.id,botId(),'Appeal decision DM failed','The member may have DMs closed; delivery will retry.');await finishClose();return;}
   await query("UPDATE rounds SET auto_unban_state='delivered' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Appeal decision delivered','Moonie sent the decision privately.');
-  // Archive and close after the successful decision and DM; the vote snapshot is also retained.
-  if(t.status==='open'){
-   const cfg=await config(g.id),p=await getPanel(g.id,t.panel_id),c:Ctx={g,member:await g.members.fetchMe(),cfg,manager:true,tier:'owner'},updated=await ticketById(g.id,t.id);
-   if(updated&&updated.verdict==='accept')await closeCase({reply:async()=>{},editReply:async()=>{},deferred:true},c,updated,p,'Appeal accepted. '+message+' Moonie sent the decision privately.').catch(()=>{});
-  }
+  await finishClose();
  }));}catch(e){console.warn('Automatic resolution pending retry',x.round_id);}
  }finally{sweepingAutoUnban=false;}
+}
+async function queueFinalArchive(ticketId:string){
+ await query("UPDATE transcripts SET final_archive_requested=true WHERE id=(SELECT id FROM transcripts WHERE ticket_id=$1 AND vote_round_id IS NULL ORDER BY id DESC LIMIT 1)",[ticketId]);
 }
 let sweepingArchives=false;
 async function sweepVoteArchives(){
  if(sweepingArchives)return;sweepingArchives=true;
  try{
+ const finals=(await query("SELECT a.id AS transcript_id,t.id,t.guild_id FROM transcripts a JOIN tickets t ON t.id=a.ticket_id WHERE a.final_archive_requested AND a.final_archive_uploaded_at IS NULL AND t.status IN ('closed','deleted') AND (a.final_archive_attempted_at IS NULL OR a.final_archive_attempted_at<now()-interval '1 minute') ORDER BY a.id LIMIT 30")).rows;
+ for(const x of finals)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{
+  const g=client.guilds.cache.get(x.guild_id),t=await ticketById(x.guild_id,x.id);if(!g||!t||!['closed','deleted'].includes(t.status))return;
+  const a=await one<{body:string}>('SELECT body FROM transcripts WHERE id=$1 AND final_archive_uploaded_at IS NULL AND final_archive_requested',[x.transcript_id]);if(!a)return;
+  await query('UPDATE transcripts SET final_archive_attempted_at=now() WHERE id=$1',[x.transcript_id]);
+  const cfg=await config(g.id);if(!cfg.archive_channel)return;
+  const c:Ctx={g,member:await g.members.fetchMe(),cfg,manager:true,tier:'owner'},ar=await privateArchiveChannel(c,cfg.archive_channel);
+  if(ar.id===t.channel_id)err('Archive channel cannot be the original ticket channel.');
+  await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Ticket conversation attached.'),[{attachment:Buffer.from(cleanTranscript(a.body)),name:'appeal-'+ticketNumber(t.id)+'.txt'}]),flags:v2,nonce:'close-'+x.transcript_id,enforceNonce:true} as any);
+  await query('UPDATE transcripts SET final_archive_uploaded_at=now() WHERE id=$1',[x.transcript_id]);
+  await query("UPDATE rounds SET archive_uploaded_at=now() WHERE ticket_id=$1 AND archive_requested_at IS NOT NULL AND archive_uploaded_at IS NULL",[t.id]);
+  await audit(t.id,botId(),'Final ticket conversation uploaded');
+ }));}catch(e){console.warn('Final archive pending retry',x.transcript_id,(e as any)?.code??'unavailable');}
  const pending=(await query("SELECT r.id AS round_id,t.id,t.guild_id FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE r.status='ended' AND r.archive_requested_at IS NOT NULL AND r.archive_uploaded_at IS NULL AND (r.archive_attempted_at IS NULL OR r.archive_attempted_at<now()-interval '5 minutes') ORDER BY r.archive_requested_at LIMIT 50")).rows;
  for(const x of pending)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{
   const g=client.guilds.cache.get(x.guild_id),t=await ticketById(x.guild_id,x.id);if(!g||!t)return;
@@ -664,6 +697,10 @@ async function sweepWorkflow(){
  const before=(w?.reminder_minutes??30)*60000;
  const expired=r.deadline.getTime()<=now;
  const row=await one<{reminded_for:Date|null;overdue_notified_at:Date|null}>("SELECT reminded_for,overdue_notified_at FROM rounds WHERE id=$1 AND question IS NOT NULL AND (status='open' OR ended_at>=deadline)",[r.id]);
+ if(expired&&(r.status==='open'||(t.guild_id===APPEAL_GUILD&&configuredAction(t.punishment_type,r.options)))){
+ const state=await one<{auto_unban_state:string|null}>('SELECT auto_unban_state FROM rounds WHERE id=$1',[r.id]);
+ if(r.status==='open'||state?.auto_unban_state==='pending'||state?.auto_unban_state==='unbanned'||state?.auto_unban_state==='delivered'||state?.auto_unban_state==null&&winningAction(t.punishment_type,r.options,(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows,1,r.threshold))return;
+ }
  if(row&&((!expired&&r.status==='open'&&before>0&&r.deadline.getTime()-now<=before&&row.reminded_for?.getTime()!==r.deadline.getTime())||(expired&&now-r.deadline.getTime()<86400000&&!row.overdue_notified_at))){
  const ids=[...new Set([t.claimed_by||r.started_by,cfg.primary_owner_id||g.ownerId])].filter(id=>id!==t.owner_id&&!t.participants.includes(id));
  let delivered=0;for(const id of ids){const m=await g.members.fetch(id).catch(()=>null);if(!m||m.user.bot)continue;const roles=[...m.roles.cache.keys()],manager=managementTier(id,g.ownerId,m.permissions.has(P.Administrator),roles,cfg)!=='reviewer';if(!canReview(manager,roles,p.staff_roles,id,t.owner_id))continue;
@@ -731,7 +768,7 @@ const webHandlers:DashboardContext<Ctx>={
   const allRoles=c.manager?await c.g.roles.fetch():null;
   const channels=c.manager?await c.g.channels.fetch():null;
   const hiddenChannels=new Set(c.manager?(await query('SELECT channel_id FROM tickets WHERE guild_id=$1 AND voting AND (owner_id=$2 OR $2=ANY(participants))',[c.g.id,c.member.id])).rows.map(r=>r.channel_id):[]);
-  return {guild:{id:c.g.id,name:c.g.name},user:{id:c.member.id,name:c.member.displayName,manager:c.manager,tier:c.tier,admin:c.tier==='owner'||c.tier==='co-owner'||c.member.permissions.has(P.Administrator)},panels:c.manager?panels:panels.map(p=>({id:p.id,title:p.title})),tickets:rows,stats,rounds:rounds.rows,settings:c.manager?c.cfg:null,roles:allRoles?[...allRoles.values()].filter(r=>r.id!==c.g.id&&!r.managed).map(r=>({id:r.id,name:r.name})):[],channels:channels?[...channels.values()].filter(ch=>ch&&!hiddenChannels.has(ch.id)&&(ch.type===ChannelType.GuildText||ch.type===ChannelType.GuildCategory)).map(ch=>({id:ch!.id,name:ch!.name,type:ch!.type})):[]};
+  return {guild:{id:c.g.id,name:c.g.name},user:{id:c.member.id,name:c.member.displayName,manager:c.manager,canForceClose:canForceClose(c),tier:c.tier,admin:c.tier==='owner'||c.tier==='co-owner'||c.member.permissions.has(P.Administrator)},panels:c.manager?panels:panels.map(p=>({id:p.id,title:p.title})),tickets:rows,stats,rounds:rounds.rows,settings:c.manager?c.cfg:null,roles:allRoles?[...allRoles.values()].filter(r=>r.id!==c.g.id&&!r.managed).map(r=>({id:r.id,name:r.name})):[],channels:channels?[...channels.values()].filter(ch=>ch&&!hiddenChannels.has(ch.id)&&(ch.type===ChannelType.GuildText||ch.type===ChannelType.GuildCategory)).map(ch=>({id:ch!.id,name:ch!.name,type:ch!.type})):[]};
  },
  async caseDetail(c,id){
   const {t,p}=await resolveTicket({},c,id);reviewerOnly(c,t,p);
