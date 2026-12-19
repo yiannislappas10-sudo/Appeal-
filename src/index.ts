@@ -1,3 +1,4 @@
+import {automationConfig,eligibleAutoVote,deadlineDecision,slothUnban,moonieBotDM} from './auto-appeal.js';
 import {savePanelImage} from './panel-image.js';
 import {createHash} from 'node:crypto';
 import {getBuilder} from './panel-builder.js';
@@ -267,12 +268,12 @@ async function reopenCase(i:any,c:Ctx,t:Ticket,p:Panel){
  await client.users.send(t.owner_id,{...card('Appeal reopened','Your appeal #'+ticketNumber(t.id)+' is open again in <#'+ch.id+'>.'),flags:v2} as any).catch(()=>{});
  return reply(i,'Ticket reopened','Case #'+ticketNumber(t.id)+' is open in <#'+ch.id+'>. Earlier archives remain saved.');
 }
-type Round={id:string;status:string;deadline:Date;quorum:number;threshold:number;started_by:string;question:string|null;options:PollOptions|null;message_id:string|null;started_at:Date};
+type Round={auto_target_guild:string|null;auto_unban:boolean;auto_state:string|null;id:string;status:string;deadline:Date;quorum:number;threshold:number;started_by:string;question:string|null;options:PollOptions|null;message_id:string|null;started_at:Date};
 async function currentRound(t:Ticket){return one<Round>('SELECT * FROM rounds WHERE ticket_id=$1 ORDER BY id DESC LIMIT 1',[t.id]);}
 const pollLabel=(r:Round,k:string)=>displayedPollOptions(r.options)[k as Choice]||label(k);
 async function pollPayload(t:Ticket,r:Round){
  const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[],result=tally(votes,r.quorum,r.threshold),options=Object.entries(displayedPollOptions(r.options));
- return card('Vote #'+r.id,escapeText(r.question||'Should this appeal be accepted?')+'\n\n'+options.map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice]).join('\n')+'\n\n'+result.total+' vote'+(result.total===1?'':'s')+' · Ends <t:'+Math.floor(r.deadline.getTime()/1000)+':R>',[row(...options.map(([k,v])=>button('poll:'+k+':'+t.id+':'+r.id,v,k==='accept'?ButtonStyle.Success:k==='deny'?ButtonStyle.Danger:ButtonStyle.Secondary))),row(button('poll:time:'+t.id+':'+r.id,'Edit time'),button('poll:stop:'+t.id+':'+r.id,'Stop vote'))]);
+ return card('Vote #'+r.id,escapeText(r.question||'Should this appeal be accepted?')+'\n\n'+options.map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice]).join('\n')+'\n\n'+result.total+' vote'+(result.total===1?'':'s')+' · Ends <t:'+Math.floor(r.deadline.getTime()/1000)+':R>'+(r.auto_unban?'\nA decisive result will be enforced automatically at the deadline.':''),[row(...options.map(([k,v])=>button('poll:'+k+':'+t.id+':'+r.id,v,k==='accept'?ButtonStyle.Success:k==='deny'?ButtonStyle.Danger:ButtonStyle.Secondary))),row(button('poll:time:'+t.id+':'+r.id,'Edit time'),button('poll:stop:'+t.id+':'+r.id,'Stop vote'))]);
 }
 async function refreshPoll(c:Ctx,t:Ticket,r:Round){if(!r.message_id)return false;try{const ch=await getChannel(c.g,t);await ch.messages.edit(r.message_id,{...await pollPayload(t,r),flags:v2} as any);return true;}catch{console.warn('Poll refresh failed',r.id);return false;}}
 async function removePoll(c:Ctx,t:Ticket,r:Round){
@@ -310,11 +311,15 @@ async function notifyReviewEnded(t:Ticket){
 async function startPoll(i:any,c:Ctx,t:Ticket,p:Panel){
  if(t.owner_id===c.member.id||t.participants.includes(c.member.id)||!c.manager&&t.claimed_by!==c.member.id)err('The assigned reviewer or management must start the vote.');
  const prev=await currentRound(t);if(prev?.status==='open'&&prev.deadline.getTime()>Date.now())err('A vote is already open.');
+ if(prev?.auto_state==='pending'||prev?.auto_state==='running')err('Automatic decision is being processed.');
+ if(prev?.auto_unban&&prev.status==='open'&&prev.deadline.getTime()<=Date.now())err('The automatic vote deadline is being processed.');
  if(prev&&(prev.status==='open'||t.voting)){await stopPoll(c,t,p,prev);t=(await ticketById(c.g.id,t.id))!;}
  const form=pollOptions({question:s(i,'question'),accept:s(i,'accept'),deny:s(i,'deny'),reduce:s(i,'reduce')});const minutes=pollMinutes(s(i,'duration'),c.cfg.vote_hours*60);
+ const autoCfg=automationConfig(),autoUnban=autoCfg?.sourceGuild===c.g.id&&eligibleAutoVote(form.options,c.manager,!!t.verdict);
+
  for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}
  if(m?.permissions.has(P.Administrator)||id===c.g.ownerId)err('Discord administrators cannot be hidden from this ticket. Remove administrator access or the added guest before starting a confidential poll.');}
- const r=(await one<Round>("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold,question,options) VALUES($1,$2,now()+($3::int * interval '1 minute'),$4,$5,$6,$7) RETURNING *",[t.id,c.member.id,minutes,c.cfg.quorum,c.cfg.threshold,form.question,form.options]))!;
+ const r=(await one<Round>("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold,question,options,auto_unban,auto_target_guild) VALUES($1,$2,now()+($3::int * interval '1 minute'),$4,$5,$6,$7,$8,$9) RETURNING *",[t.id,c.member.id,minutes,c.cfg.quorum,c.cfg.threshold,form.question,form.options,!!autoUnban,autoUnban?autoCfg!.targetGuild:null]))!;
  const hidden={...t,voting:true};await patch<Ticket>('tickets','id',t.id,{voting:true});
  try{await sync(c,hidden,p);const ch=await getChannel(c.g,hidden,true);for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}if(m&&ch.permissionsFor(m)?.has(P.ViewChannel))err('Cannot hide this channel from a participant. Poll was not published.');}const msg=await ch.send({...await pollPayload(t,r),flags:v2} as any);r.message_id=msg.id;await query('UPDATE rounds SET message_id=$2 WHERE id=$1',[r.id,msg.id]);}
  catch(e){await stopPoll(c,hidden,p,r).catch(()=>console.warn('Poll rollback needs retry',r.id));throw e;}
@@ -439,7 +444,8 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  case 'vote-end':{
  const r=await currentRound(t);if(!r||(r.status!=='open'&&!t.voting))err('No open vote.');
  if(!c.manager&&r!.started_by!==c.member.id)err('Only management or the person who started the vote can stop it.');
- await stopPoll(c,t,p,r!);await audit(t.id,c.member.id,'Stopped voting','Vote #'+r!.id);const delivered=await notifyReviewEnded(t);return reply(i,'Vote stopped','The poll was removed. Participant access was restored, and vote history is saved. Start another vote anytime.'+(delivered?'':' The appellant could not receive the review-completed DM.'));}
+ if(r!.auto_state==='pending')await query("UPDATE rounds SET auto_state='cancelled' WHERE id=$1 AND auto_state='pending'",[r!.id]);
+  await stopPoll(c,t,p,r!);await audit(t.id,c.member.id,'Stopped voting','Vote #'+r!.id);const delivered=await notifyReviewEnded(t);return reply(i,'Vote stopped','The poll was removed. Participant access was restored, and vote history is saved. Start another vote anytime.'+(delivered?'':' The appellant could not receive the review-completed DM.'));}
  case 'recuse':{
  await query('INSERT INTO recusals(ticket_id,actor,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[t.id,c.member.id,s(i,'reason')]);
  const r=await currentRound(t);if(r?.status==='open'&&r.deadline.getTime()>Date.now()){await query('DELETE FROM votes WHERE round_id=$1 AND actor=$2',[r.id,c.member.id]);await refreshPoll(c,t,r);}
@@ -570,9 +576,56 @@ async function bindPrimaryOwner(){
  });
 }
 let sweepingVotes=false;
+async function alertAutomaticFailure(c:Ctx,t:Ticket,r:Round,stage:string){
+ await audit(t.id,botId(),'Automatic appeal needs staff attention','Vote #'+r.id+' · '+stage);
+ const ids=[...new Set([c.cfg.primary_owner_id||c.g.ownerId,c.g.ownerId,r.started_by])];
+ for(const id of ids)await client.users.send(id,{content:'Appeal #'+ticketNumber(t.id)+' (vote #'+r.id+') requires manual review: '+stage+'. Check the private case audit before taking action.',allowedMentions:noMentions}).catch(()=>{});
+}
+async function runAutomaticDecision(c:Ctx,t:Ticket,p:Panel,r:Round){
+ const cfg=automationConfig();
+ const claim=await one("UPDATE rounds SET auto_state='running' WHERE id=$1 AND auto_state='pending' RETURNING id",[r.id]);if(!claim)return;
+ let stage='configuration or case changed';
+ try{
+  if(!cfg||cfg.sourceGuild!==t.guild_id||cfg.targetGuild!==r.auto_target_guild||t.verdict||t.status!=='open'||t.voting)throw Error(stage);
+  const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[];
+  const result=deadlineDecision(votes,r.quorum,r.threshold);if(!result)throw Error('No decisive result');
+  const reason='Automatic '+label(result)+' — vote #'+r.id+' reached its deadline.';
+  if(result==='accept'){
+   stage='Sloth unban not confirmed';
+   await slothUnban(cfg,t.owner_id,t.id,r.id);
+   await audit(t.id,botId(),'Sloth confirmed unban','Vote #'+r.id);
+  }
+  stage='recording the final decision';
+  await setTicket(c,t,p,{verdict:result,verdict_reason:reason,verdict_by:botId()},'Verdict',JSON.stringify({choice:result,reason,automatic:true,round:r.id}),false);
+  t=(await ticketById(c.g.id,t.id))!;
+  stage=result==='accept'?'Moonie invitation handoff failed':'Decision DM failed';
+  if(result==='accept'){
+   if(cfg.bot)await moonieBotDM(cfg.bot,t.owner_id,'Your appeal #'+ticketNumber(t.id)+' was approved and Sloth has unbanned you. You can rejoin here: '+cfg.invite);
+   else {
+    await client.users.send(cfg.human!,{content:'Appeal #'+ticketNumber(t.id)+' was approved. Sloth confirmed the unban of Discord user '+t.owner_id+'. Please send them a server invitation.',allowedMentions:noMentions});
+    await client.users.send(t.owner_id,{content:'Your appeal #'+ticketNumber(t.id)+' was approved and Sloth has unbanned you. Moonie has been asked to send your invitation.',allowedMentions:noMentions});
+   }
+   await audit(t.id,botId(),cfg.bot?'Moonie invite delivered':'Moonie invitation requested','Vote #'+r.id);
+  }else if(cfg.bot)await moonieBotDM(cfg.bot,t.owner_id,'Your appeal #'+ticketNumber(t.id)+' was denied. Your ban remains in place.');
+  else await client.users.send(t.owner_id,{content:'Your appeal #'+ticketNumber(t.id)+' was denied. Your ban remains in place.',allowedMentions:noMentions});
+  stage='ticket archive failed';
+  await closeCase({deferred:true,editReply:async()=>{}},c,t,p,reason);
+  await query("UPDATE rounds SET auto_state='done' WHERE id=$1",[r.id]);
+ }catch{
+  await query("UPDATE rounds SET auto_state='failed' WHERE id=$1",[r.id]);
+  await alertAutomaticFailure(c,t,r,stage);
+ }
+}
 async function sweepVotes(){if(sweepingVotes)return;sweepingVotes=true;try{
- const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN LATERAL (SELECT status,deadline,message_id,question FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.status='open' AND (r.status='open' AND (r.deadline<=now() OR (r.question IS NOT NULL AND r.message_id IS NULL)) OR (t.voting AND r.status<>'open')) LIMIT 100")).rows;
- for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);if(r.message_id&&r.deadline.getTime()<=Date.now())await notifyReviewEnded(t);}));}catch(e){console.warn('Vote recovery failed',x.id);}
+ const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN LATERAL (SELECT status,deadline,message_id,question,auto_state FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE (t.status='open' AND (r.status='open' AND (r.deadline<=now() OR (r.question IS NOT NULL AND r.message_id IS NULL)) OR (t.voting AND r.status<>'open') OR r.auto_state='pending')) OR r.auto_state='interrupted' LIMIT 100")).rows;
+ for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t)return;const r=await currentRound(t);if(!r||(t.status!=='open'&&r.auto_state!=='interrupted')||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'||r.auto_state==='pending'||r.auto_state==='interrupted'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);if(r.auto_unban&&r.status==='open'&&r.message_id&&r.deadline.getTime()<=Date.now()&&!t.verdict){
+ const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[];
+ if(deadlineDecision(votes,r.quorum,r.threshold)){await query("UPDATE rounds SET auto_state='pending' WHERE id=$1 AND auto_state IS NULL",[r.id]);r.auto_state='pending';}
+ }
+ if(r.status==='open'||t.voting){await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);}
+ if(r.auto_state==='interrupted'){await query("UPDATE rounds SET auto_state='failed' WHERE id=$1",[r.id]);await alertAutomaticFailure(c,t,r,'Interrupted automation; verify unban, notification and archive manually.');}
+ else if(r.auto_state==='pending')await runAutomaticDecision(c,(await ticketById(g.id,t.id))!,p,r);
+ else if(r.message_id&&r.deadline.getTime()<=Date.now())await notifyReviewEnded(t);}));}catch(e){console.warn('Vote recovery failed',x.id);}
  }finally{sweepingVotes=false;}}
 let sweepingWorkflow=false;
 async function sweepWorkflow(){
@@ -621,6 +674,7 @@ client.once('clientReady',async()=>{
 client.on('error',e=>console.error('Discord client error',e.name));
 async function start(){
  await init();
+ await query("UPDATE rounds SET auto_state='interrupted' WHERE auto_state='running'");
  // Legacy rounds were private command-only votes without a public poll. Preserve their votes, stop old sessions.
  await query("UPDATE rounds SET status='ended',ended_at=now() WHERE status='open' AND question IS NULL");
  // Recover interrupted close attempts: leave locked/hidden channels for management to reopen.
