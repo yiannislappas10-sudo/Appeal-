@@ -57,3 +57,20 @@ test('one authorized affirmative vote suffices for automatic appeals, ties and m
  assert.equal(autoAppealQuorum('ban',votePreset('ban')!,2,'another-guild'),2);
  assert.equal(configuredAction(null,{accept:'Unban',deny:'Keep ban'}),'ban');
 });
+import {gameBanType} from '../src/auto-unban.js';
+test('in-game ban routes are separate from Discord bans, and never reach Sloth',async()=>{
+ const options=votePreset('game-ban')!;
+ assert.equal(gameBanType('ban','🎮 In-Game Ban Appeal'),'game-ban');
+ assert.equal(gameBanType(null,'Ingame Ban Appeal'),'game-ban');
+ assert.equal(gameBanType('ban','Discord ban'),'ban');
+ assert.equal(gameBanType('ban','Discord Ban / In-game Ban'),'ban');
+ assert.equal(gameBanType('mute','In-game ban'),'mute');
+ assert.equal(winningAction('game-ban',options,[{choice:'accept'}],1,51),'game-ban');
+ assert.equal(winningAction('game-ban',options,[{choice:'deny'}],1,51),null);
+ assert.equal(autoAppealQuorum('game-ban',options,2,APPEAL_GUILD),1);
+ const r={id:'a',label:'In-game ban',style:1,questions:[{label:'Why?',required:true,long:true}],punishment_type:'game-ban'};
+ assert.equal(validateBuilder({mode:'buttons',routes:[r],extras:[]})?.routes[0].punishment_type,'game-ban');
+ let called=false;
+ await assert.rejects(executeSlothUnban({sourceGuildId:APPEAL_GUILD,caseId:'1',roundId:'2',userId:'111111111111111111',action:'game-ban' as never},'test',async()=>{called=true;return new Response('{}');}),/must never be sent to Sloth/);
+ assert.equal(called,false);
+});

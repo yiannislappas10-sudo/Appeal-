@@ -30,6 +30,8 @@ export async function init(){
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS inactivity_warned_at timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS auto_unban_state text;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS auto_action text;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS game_owner_notified_at timestamptz;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS game_player_notified_at timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS auto_unban_attempted_at timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_requested_at timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_attempted_at timestamptz;
