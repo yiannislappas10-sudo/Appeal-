@@ -1,3 +1,4 @@
+import {APPEAL_GUILD,winningUnban,executeSlothUnban} from './auto-unban.js';
 import {savePanelImage} from './panel-image.js';
 import {createHash} from 'node:crypto';
 import {getBuilder} from './panel-builder.js';
@@ -310,7 +311,8 @@ async function notifyReviewEnded(t:Ticket){
 async function startPoll(i:any,c:Ctx,t:Ticket,p:Panel){
  if(t.owner_id===c.member.id||t.participants.includes(c.member.id)||!c.manager&&t.claimed_by!==c.member.id)err('The assigned reviewer or management must start the vote.');
  const prev=await currentRound(t);if(prev?.status==='open'&&prev.deadline.getTime()>Date.now())err('A vote is already open.');
- if(prev&&(prev.status==='open'||t.voting)){if(prev.deadline.getTime()<=Date.now())await requestVoteArchive(prev);await stopPoll(c,t,p,prev);t=(await ticketById(c.g.id,t.id))!;}
+ if(prev&&(prev.status==='open'||t.voting)){const auto=await queueAutoUnban(t,prev);if(prev.deadline.getTime()<=Date.now())await requestVoteArchive(prev);await stopPoll(c,t,p,prev);if(auto)err('This completed vote approved an automatic unban. Wait for the result.');t=(await ticketById(c.g.id,t.id))!;}
+ if(prev&&await one("SELECT 1 FROM rounds WHERE id=$1 AND auto_unban_state IN ('pending','unbanned')",[prev.id]))err('Automatic unban is being processed. Wait for completion or issue a management verdict.');
  const form=pollOptions({question:s(i,'question'),accept:s(i,'accept'),deny:s(i,'deny'),reduce:s(i,'reduce')});const minutes=pollMinutes(s(i,'duration'),c.cfg.vote_hours*60);
  for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}
  if(m?.permissions.has(P.Administrator)||id===c.g.ownerId)err('Discord administrators cannot be hidden from this ticket. Remove administrator access or the added guest before starting a confidential poll.');}
@@ -573,10 +575,52 @@ let sweepingVotes=false;
 async function requestVoteArchive(r:Round){
  if(r.question&&r.message_id)await query('UPDATE rounds SET archive_requested_at=COALESCE(archive_requested_at,now()) WHERE id=$1',[r.id]);
 }
+async function queueAutoUnban(t:Ticket,r:Round){
+ if(t.guild_id!==APPEAL_GUILD||t.verdict||r.status!=='open'||!r.message_id||r.deadline.getTime()>Date.now())return false;
+ const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[];
+ if(!winningUnban(r.options,votes,r.quorum,r.threshold))return false;
+ await query("UPDATE rounds SET auto_unban_state=COALESCE(auto_unban_state,'pending') WHERE id=$1",[r.id]);
+ return true;
+}
 async function sweepVotes(){if(sweepingVotes)return;sweepingVotes=true;try{
  const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN LATERAL (SELECT status,deadline,message_id,question FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.status='open' AND (r.status='open' AND (r.deadline<=now() OR (r.question IS NOT NULL AND r.message_id IS NULL)) OR (t.voting AND r.status<>'open')) LIMIT 100")).rows;
- for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);if(r.deadline.getTime()<=Date.now())await requestVoteArchive(r);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);if(r.message_id&&r.deadline.getTime()<=Date.now())await notifyReviewEnded(t);}));}catch(e){console.warn('Vote recovery failed',x.id);}
+ for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);const auto=await queueAutoUnban(t,r);if(r.deadline.getTime()<=Date.now())await requestVoteArchive(r);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);if(!auto&&r.message_id&&r.deadline.getTime()<=Date.now())await notifyReviewEnded(t);}));}catch(e){console.warn('Vote recovery failed',x.id);}
  }finally{sweepingVotes=false;}}
+let sweepingAutoUnban=false;
+async function sweepAutoUnbans(){
+ if(sweepingAutoUnban)return;sweepingAutoUnban=true;
+ try{
+ const rows=(await query("SELECT r.id round_id,t.id,t.guild_id FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE r.status='ended' AND r.auto_unban_state IN ('pending','unbanned') AND (r.auto_unban_attempted_at IS NULL OR r.auto_unban_attempted_at<now()-interval '1 minute') ORDER BY r.id LIMIT 30")).rows;
+ for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{
+  const t=await ticketById(x.guild_id,x.id),g=client.guilds.cache.get(x.guild_id);if(!t||!g||t.guild_id!==APPEAL_GUILD)return;
+  const r=await one<Round&{auto_unban_state:string}>("SELECT * FROM rounds WHERE id=$1 AND ticket_id=$2",[x.round_id,t.id]);
+  if(!r||!['pending','unbanned'].includes(r.auto_unban_state))return;
+  const latest=await currentRound(t);
+  if(latest?.id!==r.id||(r.auto_unban_state==='pending'&&(t.status!=='open'||t.verdict&&t.verdict!=='accept'))){
+   await query("UPDATE rounds SET auto_unban_state='cancelled' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Automatic unban cancelled','A subsequent round or management decision superseded the vote.');return;
+  }
+  await query('UPDATE rounds SET auto_unban_attempted_at=now() WHERE id=$1',[r.id]);
+  const result=await executeSlothUnban({sourceGuildId:t.guild_id,caseId:t.id,roundId:r.id,userId:t.owner_id},process.env.CONTROL_PANEL_BRIDGE_SECRET||'');
+  if(result.status==='not_banned'||result.status==='ban_changed'){
+   await query("UPDATE rounds SET auto_unban_state='review' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Automatic unban requires review',result.status==='not_banned'?'No active main-server ban found.':'The original ban changed; no further action taken.');return;
+  }
+  if(r.auto_unban_state==='pending'){
+   if(!t.verdict)await patch<Ticket>('tickets','id',t.id,{verdict:'accept',verdict_reason:'Automatic unban approved by vote #'+r.id,verdict_by:botId()});
+   await query("UPDATE rounds SET auto_unban_state='unbanned' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Automatic unban confirmed','Sloth removed the main-server ban for vote #'+r.id);
+  }
+  if(result.status==='unbanned_no_invite'){await audit(t.id,botId(),'Invite pending','Sloth removed the ban but could not create an invite. Check Create Invite permission.');return;}
+  if(t.verdict&&t.verdict!=='accept'){await query("UPDATE rounds SET auto_unban_state='review' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Invite withheld','Management changed the verdict after unban.');return;}
+  try{await client.users.send(t.owner_id,{...card('Appeal accepted — you have been unbanned','Your appeal #'+ticketNumber(t.id)+' was accepted. Your ban in the main server has been removed.\n\nYou can rejoin using this single-use invitation (expires in 24 hours):\n'+result.invite),flags:v2,nonce:'unban-'+r.id,enforceNonce:true} as any);}
+  catch{await audit(t.id,botId(),'Unban invitation DM failed','The member may have DMs closed; delivery will retry.');return;}
+  await query("UPDATE rounds SET auto_unban_state='delivered' WHERE id=$1",[r.id]);await audit(t.id,botId(),'Unban invitation delivered','Moonie sent the one-use server invite privately.');
+  // Archive and close after the successful decision and DM; the vote snapshot is also retained.
+  if(t.status==='open'){
+   const cfg=await config(g.id),p=await getPanel(g.id,t.panel_id),c:Ctx={g,member:await g.members.fetchMe(),cfg,manager:true,tier:'owner'},updated=await ticketById(g.id,t.id);
+   if(updated&&updated.verdict==='accept')await closeCase({reply:async()=>{},editReply:async()=>{},deferred:true},c,updated,p,'Appeal accepted. Sloth removed the ban and Moonie sent a server invite.').catch(()=>{});
+  }
+ }));}catch(e){console.warn('Automatic unban pending retry',x.round_id);}
+ }finally{sweepingAutoUnban=false;}
+}
 let sweepingArchives=false;
 async function sweepVoteArchives(){
  if(sweepingArchives)return;sweepingArchives=true;
@@ -647,7 +691,7 @@ async function refreshActivePolls(){
  for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open'||!t.voting)return;const r=await currentRound(t);if(!r||r.status!=='open'||r.deadline.getTime()<=Date.now())return;const c:Ctx={g,member:await g.members.fetchMe(),cfg:await config(g.id),manager:true,tier:'owner'};await refreshPoll(c,t,r);}));}catch{console.warn('Active poll refresh failed',x.id);}
 }
 client.once('clientReady',async()=>{
- try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void refreshActivePolls().catch(console.warn);void sweepVotes().then(sweepVoteArchives).catch(console.warn);setInterval(()=>void sweepVotes().then(sweepVoteArchives).catch(console.warn),5000).unref();setInterval(()=>void sweepWorkflow().catch(console.warn),60000).unref();void sweepWorkflow().catch(console.warn);}
+ try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void refreshActivePolls().catch(console.warn);void sweepVotes().then(sweepAutoUnbans).then(sweepVoteArchives).catch(console.warn);setInterval(()=>void sweepVotes().then(sweepAutoUnbans).then(sweepVoteArchives).catch(console.warn),5000).unref();setInterval(()=>void sweepWorkflow().catch(console.warn),60000).unref();void sweepWorkflow().catch(console.warn);}
  catch(e){console.error('Command registration failed',e);process.exit(1);}
 });
 client.on('error',e=>console.error('Discord client error',e.name));

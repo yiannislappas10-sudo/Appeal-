@@ -28,6 +28,8 @@ export async function init(){
  ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS workflow jsonb NOT NULL DEFAULT '{}';
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS waiting_since timestamptz;
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS inactivity_warned_at timestamptz;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS auto_unban_state text;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS auto_unban_attempted_at timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_requested_at timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_attempted_at timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_uploaded_at timestamptz;
