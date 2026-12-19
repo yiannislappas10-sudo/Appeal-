@@ -35,7 +35,7 @@ The dashboard retains all ticket actions. Force Close is management-only and req
 
 - Access is denied to @everyone and explicitly granted to the appellant, added participants, authorized reviewers and management. Discord server owners and Administrator permission can bypass channel restrictions; do not grant Administrator to untrusted staff.
 - Staff opinions and votes are never sent into the appellant's ticket. Reviewers see anonymous opinions and aggregate results. Management sees voter identities and reasoning via ephemeral responses and a private TXT attachment.
-- Management retains final authority. A verdict records the recommendation, reason, and whether it overrides the vote. Abstentions count toward quorum but not the decisive majority. Decisions are not automatically enforced as Discord bans/unbans.
+- Management retains final authority. A verdict records the recommendation, reason, and whether it overrides the vote. Abstentions count toward quorum but not the decisive majority. Manual verdicts are not automatically enforced as Discord bans/unbans. Optional deadline-based enforcement is described below.
 - Closing hides the case from reviewers and participants, saves a plain TXT transcript of accessible message history, and attempts to save each attachment (up to 25 MiB each) to the mounted volume. Deleted messages cannot be recovered; failed attachment downloads are recorded in the archive. If configured, the bot uploads the TXT to the private archive channel. Internal audit, notes, opinions and votes are separate management-only TXT exports.
 - Deletion permanently deletes only a closed Discord channel; database records and saved files are kept. Reopening retains earlier transcript snapshots. Retention and deletion of stored personal data must be managed by the operator according to applicable policy. Set Railway backups for the Postgres database and archive volume.
 - Review your server role assignments and test permissions using non-admin test accounts before using real cases. The archive volume is not published as a website.
@@ -77,3 +77,22 @@ appearance. The current bot supports four customizable notification titles,
 plus per-panel text, image, question, button label and color. The Discord
 server owner remains responsible for ensuring existing archived files and
 archive channels retain appropriate access when management roles change.
+
+## Optional automatic appeal enforcement
+
+Configure the same dedicated `APPEAL_UNBAN_SECRET` on Appeal and the Sloth website.
+Set `APPEAL_AUTO_SOURCE_GUILD_ID` and `APPEAL_AUTO_TARGET_GUILD_ID` on Appeal, and
+`APPEAL_SOURCE_GUILD_ID` on Sloth (its existing `GUILD_ID` is the target).
+Configure either `MOONIE_USER_ID` (a staff member who receives an invitation task)
+or `MOONIE_BOT_TOKEN` and `MOONIE_INVITE_URL` (a Discord bot and valid invite for the target server).
+Do not commit credentials. Sloth needs Ban Members and a persistent website data volume.
+
+Only new manager-started binary polls labeled Unban / Keep ban are armed;
+existing polls, custom options, manually stopped polls and inconclusive results
+are not enforced. The target guild is recorded when the poll starts. On a
+decisive deadline, Sloth confirms the unban before Moonie is notified.
+A decisive denial sends a rejection and does not modify the ban.
+The bot records the verdict and archives the ticket. Failures are recorded and
+staff are notified for manual handling; uncertain requests are not replayed.
+A human Moonie must still send the invitation personally. A bot can fail to DM
+a user who blocks DMs or does not share a server. Verify live behavior in a test guild.
