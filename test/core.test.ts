@@ -91,11 +91,15 @@ test('appellant timeframe notice includes an exact localizable deadline and neve
  assert.match(appealTimingNotice('12',deadline,true).title,/updated/i);
 });
 
-test('vote archive records labeled tallies without treating recommendation as verdict',async()=>{
- const {voteArchiveReason}=await import('../src/core.js');
- const options={accept:'Unban',deny:'Keep ban'};
- const decisive=voteArchiveReason('3',options,[{choice:'accept'},{choice:'accept'}],2,51);
- assert.match(decisive,/Vote #3 ended/);assert.match(decisive,/Unban: 2/);assert.match(decisive,/Recommendation: Unban/);assert.match(decisive,/not an automatic verdict/);
- assert.match(voteArchiveReason('4',options,[{choice:'accept'}],2,51),/No majority \/ quorum/);
- assert.match(voteArchiveReason('5',options,[{choice:'accept'},{choice:'deny'}],2,51),/No majority \/ quorum/);
+test('ticket archives omit poll results and keep readable ticket conversation',async()=>{
+ const {archiveComponentText,cleanTranscript}=await import('../src/archive.js');
+ const response=card('Staff response','Please send evidence.').components;
+ const poll=card('Vote #3','Unban: 2',[{type:1,components:[{type:2,custom_id:'poll:accept:1:3'}]}]).components;
+ assert.equal(archiveComponentText(response),'## Staff response\nPlease send evidence.');
+ assert.equal(archiveComponentText(poll),null);
+ assert.equal(archiveComponentText(header(t,p).components),null);
+ const old=['APPEAL #0001','Archive reason: Vote #3 ended. Unban: 2 | Keep ban: 0. Recommendation: Unban. This is a vote-end snapshot, not an automatic verdict.','Original answer: My explanation','','MESSAGES (visible history)','','[2026-12-19T13:00:00.000Z] Appellant (1): Hello','','[2026-12-19T13:01:00.000Z] Moonie (2): ','Components: '+JSON.stringify(response),'','[2026-12-19T13:02:00.000Z] Moonie (2): ','Components: '+JSON.stringify(poll)].join('\n');
+ const cleaned=cleanTranscript(old);assert.match(cleaned,/My explanation/);assert.match(cleaned,/Hello/);assert.match(cleaned,/Please send evidence/);assert.doesNotMatch(cleaned,/Vote #3|Unban: 2|Recommendation:|Components:/);
+ const newText='MESSAGES (conversation)\n\n[2026-12-19T13:00:00.000Z] Member (1): My own text\nComponents: '+JSON.stringify(poll);
+ assert.equal(cleanTranscript(newText),newText);
 });

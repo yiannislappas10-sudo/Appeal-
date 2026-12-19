@@ -5,11 +5,11 @@ import {getBuilder} from './panel-builder.js';
 import {Client,GatewayIntentBits,PermissionFlagsBits as P,ChannelType,MessageFlags,ButtonStyle,ModalBuilder,TextInputBuilder,TextInputStyle,ActionRowBuilder, type GuildMember,type Guild,type TextChannel} from 'discord.js';
 import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type Panel,type Ticket,type Config} from './db.js';
 import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
-import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices,pollOptions,pollMinutes,appealTimingNotice,voteArchiveReason,displayedPollOptions,type PollOptions,type Choice} from './core.js';
+import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices,pollOptions,pollMinutes,appealTimingNotice,displayedPollOptions,type PollOptions,type Choice} from './core.js';
 import {commands,commandAction} from './commands.js';
 import {startDashboard,type DashboardContext} from './dashboard.js';
 import {messageTemplate,validatePanel,validateSettings,checkCommandRole,managementTier,canOverrideVerdict,snowflake,ownerGuild,canManageCase,coOwnerIds} from './dashboard-rules.js';
-import {collectTranscript,collectMissingChannelTranscript,latestTranscript,managementRecord,archivedAttachment} from './archive.js';
+import {collectTranscript,collectMissingChannelTranscript,latestTranscript,managementRecord,archivedAttachment,cleanTranscript} from './archive.js';
 
 const token=process.env.DISCORD_TOKEN;
 if(!token||!process.env.DATABASE_URL){console.error('Set DISCORD_TOKEN and DATABASE_URL in Railway variables.');process.exit(1);}
@@ -58,6 +58,7 @@ async function getPanel(guild:string,id:string){return await panelById(guild,idO
 async function resolveTicket(i:any,c:Ctx,id?:string){
  const t=id?await ticketById(c.g.id,idOnly(id)):await one<Ticket>('SELECT * FROM tickets WHERE guild_id=$1 AND channel_id=$2',[c.g.id,i.channelId]);
  if(!t)err('Ticket not found. Use this inside a ticket or supply a case ID.');
+ if(t!.voting&&(t!.owner_id===c.member.id||t!.participants.includes(c.member.id)))err('This case is currently hidden during voting.');
  const p=await getPanel(c.g.id,t!.panel_id);return {t:t!,p:{...p,category_id:t!.route_category||p.category_id}};
 }
 async function getChannel(g:Guild,t:Ticket,force=false):Promise<TextChannel>{
@@ -245,7 +246,7 @@ async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string,force=false)
  await patch<Ticket>('tickets','id',t.id,{status:'closed',locked:true,close_reason:reason,closed_at:closed.closed_at});
  await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
  await audit(t.id,c.member.id,force?'Force closed':'Closed',reason);
- if(c.cfg.archive_channel){try{const ar=await privateArchiveChannel(c,c.cfg.archive_channel);await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Closed by <@'+c.member.id+'>. Management records are available through /archive export.'),[{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'.txt'}]),flags:v2} as any);}catch{await audit(t.id,c.member.id,'Archive channel upload failed','TXT retained in database and volume.');}}
+ if(c.cfg.archive_channel){try{const ar=await privateArchiveChannel(c,c.cfg.archive_channel);await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Closed by <@'+c.member.id+'>. Ticket conversation attached.'),[{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'.txt'}]),flags:v2} as any);}catch{await audit(t.id,c.member.id,'Archive channel upload failed','TXT retained in database and volume.');}}
  await client.users.send(t.owner_id,{...card(messageTemplate(c.cfg,'closed_title',{case:ticketNumber(t.id)}),escapeText(reason),[],0xb34444),flags:v2} as any).catch(()=>{});
  return reply(i,force?'Ticket force closed':'Ticket closed','The ticket is now hidden from participants and reviewers. TXT archive saved; management can retrieve it with /archive export.');
  }catch(e){const current=await ticketById(c.g.id,t.id);if(current?.status==='closing'||current?.status==='open'){await ch.setParent(p.category_id,{lockPermissions:false}).catch(()=>{});await sync(c,t,p).catch(()=>{});await patch<Ticket>('tickets','id',t.id,{status:'open'}).catch(()=>{});}throw e;}
@@ -357,9 +358,9 @@ async function exportCase(i:any,c:Ctx,t:Ticket){
  managerOnly(c);
  const body=await latestTranscript(t.id);if(!body)err('No archive yet. A TXT transcript is saved when voting ends or the ticket closes.');
  const snapshots=(await query('SELECT body,created_at FROM transcripts WHERE ticket_id=$1 ORDER BY id',[t.id])).rows;
- const complete=snapshots.map((x,n)=>'===== ARCHIVE '+(n+1)+' · '+x.created_at.toISOString()+' =====\n'+x.body).join('\n\n');
- const files=[{attachment:Buffer.from(complete),name:'appeal-'+ticketNumber(t.id)+'.txt'},{attachment:Buffer.from(await managementRecord(t)),name:'appeal-'+ticketNumber(t.id)+'-management.txt'}];
- return reply(i,'Private archive','TXT transcript and separate confidential management record.',[],files);
+ const complete=snapshots.map((x,n)=>'===== ARCHIVE '+(n+1)+' · '+x.created_at.toISOString()+' =====\n'+cleanTranscript(x.body)).join('\n\n');
+ const files=[{attachment:Buffer.from(complete),name:'appeal-'+ticketNumber(t.id)+'.txt'}];
+ return reply(i,'Private archive','Ticket conversation TXT.',[],files);
 }
 async function deleteCase(i:any,c:Ctx,t:Ticket){
  managerOnly(c);if(t.status!=='closed')err('Close and archive the ticket before deleting its channel.');
@@ -468,7 +469,7 @@ async function history(i:any,c:Ctx){
  managerOnly(c);
  const id=s(i,'case'),member=i.options.getUser('member');
  if(!id&&!member)err('Provide a case ID or member.');
- const results=(await query('SELECT * FROM tickets WHERE guild_id=$1 AND ($2::bigint IS NULL OR id=$2::bigint) AND ($3::text IS NULL OR owner_id=$3) ORDER BY id DESC LIMIT 25',[c.g.id,id?idOnly(id):null,member?.id??null])).rows as Ticket[];
+ const results=(await query('SELECT * FROM tickets WHERE guild_id=$1 AND ($2::bigint IS NULL OR id=$2::bigint) AND ($3::text IS NULL OR owner_id=$3) AND (NOT voting OR (owner_id<>$4 AND NOT ($4=ANY(participants)))) ORDER BY id DESC LIMIT 25',[c.g.id,id?idOnly(id):null,member?.id??null,c.member.id])).rows as Ticket[];
  const body=results.map(t=>'**#'+ticketNumber(t.id)+'** — '+t.status+' | <@'+t.owner_id+'> | '+(t.verdict?label(t.verdict):'No verdict')+' | <t:'+Math.floor(t.created_at.getTime()/1000)+':d>').join('\n')||'No cases found.';
  return reply(i,'Case history',body+'\n\nUse /archive export case:<ID> for saved transcripts.');
 }
@@ -633,22 +634,21 @@ async function sweepVoteArchives(){
   const r=await one<Round&{archive_uploaded_at:Date|null}>("SELECT * FROM rounds WHERE id=$1 AND ticket_id=$2 AND status='ended' AND archive_requested_at IS NOT NULL",[x.round_id,t.id]);if(!r||r.archive_uploaded_at)return;
   await query('UPDATE rounds SET archive_attempted_at=now() WHERE id=$1',[r.id]);
   let body=(await one<{body:string}>('SELECT body FROM transcripts WHERE vote_round_id=$1',[r.id]))?.body;
-  const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[];
-  const reason=voteArchiveReason(r.id,r.options,votes,r.quorum,r.threshold);
+  const reason='Ticket conversation snapshot';
   if(!body){
    let ch:TextChannel|null=null;
    if(t.channel_id){try{ch=await getChannel(g,t,true);}catch(e){if(Number((e as any)?.code)!==10003)throw e;}}
    body=ch?await collectTranscript(t,ch,reason,r.id):await collectMissingChannelTranscript(t,reason,r.id);
-   await audit(t.id,botId(),'Vote transcript saved','Vote #'+r.id);
+   await audit(t.id,botId(),'Ticket conversation snapshot saved','Round #'+r.id);
   }
   const cfg=await config(g.id);if(!cfg.archive_channel)return;
   const c:Ctx={g,member:await g.members.fetchMe(),cfg,manager:true,tier:'owner'},ar=await privateArchiveChannel(c,cfg.archive_channel);
   if(ar.id===t.channel_id)err('Archive channel cannot be the original ticket channel.');
   // A deterministic nonce protects against duplicate sends during transient Discord retries.
   const nonce='vote-'+r.id;
-  await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id)+' · Vote #'+r.id,'Vote completed. The TXT snapshot is saved. '+(t.verdict?'Verdict: '+label(t.verdict):'Management can still finalize the verdict.')), [{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'-vote-'+r.id+'.txt'}]),flags:v2,nonce,enforceNonce:true} as any);
+  await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id),'Ticket conversation attached.'), [{attachment:Buffer.from(cleanTranscript(body)),name:'appeal-'+ticketNumber(t.id)+'-transcript.txt'}]),flags:v2,nonce,enforceNonce:true} as any);
   await query('UPDATE rounds SET archive_uploaded_at=now() WHERE id=$1',[r.id]);
-  await audit(t.id,botId(),'Vote transcript uploaded','Vote #'+r.id);
+  await audit(t.id,botId(),'Ticket conversation snapshot uploaded','Round #'+r.id);
  }));}catch(e){console.warn('Vote archive pending retry',x.round_id,(e as any)?.code??'unavailable');}
  }finally{sweepingArchives=false;}
 }
@@ -730,7 +730,8 @@ const webHandlers:DashboardContext<Ctx>={
   const rounds=await query("SELECT r.ticket_id,r.deadline FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE t.guild_id=$1 AND (NOT t.voting OR (t.owner_id<>$2 AND NOT ($2=ANY(t.participants)))) AND (t.owner_id<>$2 OR $5::boolean) AND t.status='open' AND r.status='open' AND r.deadline>now() AND ($3::boolean OR t.panel_id=ANY($4::bigint[]))",[c.g.id,c.member.id,c.manager,ids,c.tier==='owner']);
   const allRoles=c.manager?await c.g.roles.fetch():null;
   const channels=c.manager?await c.g.channels.fetch():null;
-  return {guild:{id:c.g.id,name:c.g.name},user:{id:c.member.id,name:c.member.displayName,manager:c.manager,tier:c.tier,admin:c.tier==='owner'||c.tier==='co-owner'||c.member.permissions.has(P.Administrator)},panels:c.manager?panels:panels.map(p=>({id:p.id,title:p.title})),tickets:rows,stats,rounds:rounds.rows,settings:c.manager?c.cfg:null,roles:allRoles?[...allRoles.values()].filter(r=>r.id!==c.g.id&&!r.managed).map(r=>({id:r.id,name:r.name})):[],channels:channels?[...channels.values()].filter(ch=>ch&&(ch.type===ChannelType.GuildText||ch.type===ChannelType.GuildCategory)).map(ch=>({id:ch!.id,name:ch!.name,type:ch!.type})):[]};
+  const hiddenChannels=new Set(c.manager?(await query('SELECT channel_id FROM tickets WHERE guild_id=$1 AND voting AND (owner_id=$2 OR $2=ANY(participants))',[c.g.id,c.member.id])).rows.map(r=>r.channel_id):[]);
+  return {guild:{id:c.g.id,name:c.g.name},user:{id:c.member.id,name:c.member.displayName,manager:c.manager,tier:c.tier,admin:c.tier==='owner'||c.tier==='co-owner'||c.member.permissions.has(P.Administrator)},panels:c.manager?panels:panels.map(p=>({id:p.id,title:p.title})),tickets:rows,stats,rounds:rounds.rows,settings:c.manager?c.cfg:null,roles:allRoles?[...allRoles.values()].filter(r=>r.id!==c.g.id&&!r.managed).map(r=>({id:r.id,name:r.name})):[],channels:channels?[...channels.values()].filter(ch=>ch&&!hiddenChannels.has(ch.id)&&(ch.type===ChannelType.GuildText||ch.type===ChannelType.GuildCategory)).map(ch=>({id:ch!.id,name:ch!.name,type:ch!.type})):[]};
  },
  async caseDetail(c,id){
   const {t,p}=await resolveTicket({},c,id);reviewerOnly(c,t,p);
@@ -826,7 +827,7 @@ const webHandlers:DashboardContext<Ctx>={
   if(kind==='management')return {name:'appeal-'+ticketNumber(t.id)+'-management.txt',attachment:Buffer.from(await managementRecord(t))};
   const snapshots=(await query('SELECT body,created_at FROM transcripts WHERE ticket_id=$1 ORDER BY id',[t.id])).rows;
   if(!snapshots.length)err('No transcript is saved for this case.');
-  return {name:'appeal-'+ticketNumber(t.id)+'.txt',attachment:Buffer.from(snapshots.map((x,n)=>'===== ARCHIVE '+(n+1)+' · '+x.created_at.toISOString()+' =====\n'+x.body).join('\n\n'))};
+  return {name:'appeal-'+ticketNumber(t.id)+'.txt',attachment:Buffer.from(snapshots.map((x,n)=>'===== ARCHIVE '+(n+1)+' · '+x.created_at.toISOString()+' =====\n'+cleanTranscript(x.body)).join('\n\n'))};
  },
  async audit(c){managerOnly(c);return {settings:(await query('SELECT actor,action,detail,at FROM guild_audit WHERE guild_id=$1 ORDER BY id DESC LIMIT 200',[c.g.id])).rows,cases:(await query('SELECT a.ticket_id,a.actor,a.action,a.detail,a.at FROM audit a JOIN tickets t ON t.id=a.ticket_id WHERE t.guild_id=$1 AND (NOT t.voting OR (t.owner_id<>$2 AND NOT ($2=ANY(t.participants)))) AND (t.owner_id<>$2 OR $3::boolean) ORDER BY a.id DESC LIMIT 200',[c.g.id,c.member.id,c.tier==='owner'])).rows};}
 };

@@ -64,7 +64,3 @@ export function appealTimingNotice(ticketId:string,deadline:Date,updated=false){
  };
 }
 
-export function voteArchiveReason(roundId:string,options:PollOptions|null,votes:{choice:string}[],quorum:number,threshold:number){
- const result=tally(votes,quorum,threshold),displayed=displayedPollOptions(options);
- return 'Vote #'+roundId+' ended. '+Object.entries(displayed).map(([k,v])=>v+': '+result.counts[k as Choice]).join(' | ')+'. Recommendation: '+(result.recommendation?(displayed[result.recommendation]||label(result.recommendation)):'No majority / quorum; management review required')+'. This is a vote-end snapshot, not an automatic verdict.';
-}

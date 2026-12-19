@@ -24,14 +24,49 @@ async function saveAttachment(t:Ticket,a:{id:string;name:string|null;url:string;
  await query('INSERT INTO archive_files(ticket_id,attachment_id,filename,disk_path,size,error) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(ticket_id,attachment_id) DO UPDATE SET disk_path=EXCLUDED.disk_path,error=EXCLUDED.error',[t.id,a.id,a.name||'attachment',path,a.size,error]);
  return path?'Archived: '+a.name:'Not downloaded: '+a.name+' ('+error+')';
 }
+// Keep human-readable Components V2 content, not control metadata or poll results.
+type TranscriptComponent={type?:number;content?:string;custom_id?:string;components?:TranscriptComponent[];accessory?:TranscriptComponent};
+function walkComponents(components:TranscriptComponent[]):TranscriptComponent[]{
+ return components.flatMap(c=>[c,...walkComponents(c.components??[]),...walkComponents(c.accessory?[c.accessory]:[])]);
+}
+export function archiveComponentText(components:TranscriptComponent[]){
+ const nodes=walkComponents(components);
+ // Poll buttons are machine-generated and identify our confidential voting message.
+ if(nodes.some(c=>c.custom_id?.startsWith('poll:'))||nodes.some(c=>c.custom_id?.startsWith('ticket:manage:')))return null;
+ return nodes.filter(c=>c.type===10&&typeof c.content==='string').map(c=>c.content).join('\n');
+}
+// Existing snapshots may contain an old generated vote-summary header or component JSON.
+// Keep the original stored records intact, but never include those generated details in new exports.
+export function cleanTranscript(body:string){
+ const headerEnd=body.indexOf('\nOriginal answer: ');
+ if(headerEnd>=0){
+  const header=body.slice(0,headerEnd).replace(/^(Archive reason|Closing reason): Vote #\d+ ended\.[\s\S]*?This is a vote-end snapshot, not an automatic verdict\.$/m,'$1: Ticket conversation snapshot');
+  body=header+body.slice(headerEnd);
+ }
+ if(!body.includes('\nMESSAGES (visible history)'))return body;
+ const blocks=body.split(/\n\n(?=\[\d{4}-\d{2}-\d{2}T[^\]]+\] )/);
+ return blocks.flatMap((block,n)=>{
+  if(n===0)return [block];
+  let omit=false;
+  const lines=block.split('\n').flatMap(line=>{
+   if(!line.startsWith('Components: '))return [line];
+   try{const parsed=JSON.parse(line.slice(12));if(!Array.isArray(parsed))return [line];const content=archiveComponentText(parsed);if(content===null){omit=true;return [];}return content?[content]:[];}catch{return [line];}
+  });
+  return omit?[]:[lines.join('\n')];
+ }).join('\n\n');
+}
 export async function collectTranscript(t:Ticket,ch:TextChannel,reason:string,roundId?:string){
  const messages:Message[]=[];let before:string|undefined;
  for(;;){const batch=await ch.messages.fetch({limit:100,before});if(!batch.size)break;messages.push(...batch.values());before=batch.last()!.id;if(batch.size<100)break;}
  messages.reverse();
- const lines=['APPEAL #'+ticketNumber(t.id),'Guild: '+t.guild_id,'Appellant: '+t.owner_id,'Opened: '+t.created_at.toISOString(),(roundId?'Archive reason: ':'Closing reason: ')+reason,'Original answer: '+t.answer,'','MESSAGES (visible history)'];
+ const lines=['APPEAL #'+ticketNumber(t.id),'Guild: '+t.guild_id,'Appellant: '+t.owner_id,'Opened: '+t.created_at.toISOString(),(roundId?'Archive reason: ':'Closing reason: ')+reason,'Original answer: '+t.answer,'','MESSAGES (conversation)'];
  for(const m of messages){
+  if(m.id===t.header_id||m.poll)continue;
+  const componentText=m.components.length?archiveComponentText(m.components.map(c=>c.toJSON()) as TranscriptComponent[]):'';
+  if(componentText===null)continue;
   lines.push('','['+m.createdAt.toISOString()+'] '+m.author.tag+' ('+m.author.id+')'+(m.editedAt?' [edited '+m.editedAt.toISOString()+']':'')+': '+m.content);
-  if(m.author.bot&&m.components.length)lines.push('Components: '+JSON.stringify(m.components.map(c=>c.toJSON())));
+  if(componentText)lines.push(componentText);
+  for(const embed of m.embeds){if(embed.title)lines.push(embed.title);if(embed.description)lines.push(embed.description);for(const field of embed.fields)lines.push(field.name+': '+field.value);}
   for(const a of m.attachments.values())lines.push(await saveAttachment(t,a));
   if(m.reference?.messageId)lines.push('Reply to: '+m.reference.messageId);
  }
