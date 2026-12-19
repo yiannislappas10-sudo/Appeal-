@@ -4,7 +4,7 @@ import {getBuilder} from './panel-builder.js';
 import {Client,GatewayIntentBits,PermissionFlagsBits as P,ChannelType,MessageFlags,ButtonStyle,ModalBuilder,TextInputBuilder,TextInputStyle,ActionRowBuilder, type GuildMember,type Guild,type TextChannel} from 'discord.js';
 import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type Panel,type Ticket,type Config} from './db.js';
 import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
-import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices,pollOptions,pollMinutes,appealTimingNotice,displayedPollOptions,type PollOptions,type Choice} from './core.js';
+import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices,pollOptions,pollMinutes,appealTimingNotice,voteArchiveReason,displayedPollOptions,type PollOptions,type Choice} from './core.js';
 import {commands,commandAction} from './commands.js';
 import {startDashboard,type DashboardContext} from './dashboard.js';
 import {messageTemplate,validatePanel,validateSettings,checkCommandRole,managementTier,canOverrideVerdict,snowflake,ownerGuild,canManageCase,coOwnerIds} from './dashboard-rules.js';
@@ -90,8 +90,8 @@ async function setTicket(c:Ctx,t:Ticket,p:Panel,fields:Record<string,unknown>,ac
  return updated;
 }
 async function privateArchiveChannel(c:Ctx,id:string){
- const ch=await textChannel(c.g,id);
- if(ch.permissionsFor(c.g.roles.everyone)?.has(P.ViewChannel))err('Archive channel must deny View Channel to @everyone.');
+ const ch=await c.g.channels.fetch(id,{force:true});if(ch?.type!==ChannelType.GuildText)throw Error('Select a text channel ID from this server.');
+ if(!ch.permissionOverwrites.cache.get(c.g.id)?.deny.has(P.ViewChannel)||ch.permissionsFor(c.g.roles.everyone)?.has(P.ViewChannel))err('Archive channel must deny View Channel to @everyone.');
  for(const o of ch.permissionOverwrites.cache.values()){
   if(!o.allow.has(P.ViewChannel))continue;
   if(o.id===botId()||c.cfg.manager_roles.includes(o.id))continue;
@@ -310,7 +310,7 @@ async function notifyReviewEnded(t:Ticket){
 async function startPoll(i:any,c:Ctx,t:Ticket,p:Panel){
  if(t.owner_id===c.member.id||t.participants.includes(c.member.id)||!c.manager&&t.claimed_by!==c.member.id)err('The assigned reviewer or management must start the vote.');
  const prev=await currentRound(t);if(prev?.status==='open'&&prev.deadline.getTime()>Date.now())err('A vote is already open.');
- if(prev&&(prev.status==='open'||t.voting)){await stopPoll(c,t,p,prev);t=(await ticketById(c.g.id,t.id))!;}
+ if(prev&&(prev.status==='open'||t.voting)){if(prev.deadline.getTime()<=Date.now())await requestVoteArchive(prev);await stopPoll(c,t,p,prev);t=(await ticketById(c.g.id,t.id))!;}
  const form=pollOptions({question:s(i,'question'),accept:s(i,'accept'),deny:s(i,'deny'),reduce:s(i,'reduce')});const minutes=pollMinutes(s(i,'duration'),c.cfg.vote_hours*60);
  for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}
  if(m?.permissions.has(P.Administrator)||id===c.g.ownerId)err('Discord administrators cannot be hidden from this ticket. Remove administrator access or the added guest before starting a confidential poll.');}
@@ -353,7 +353,7 @@ async function addRemove(c:Ctx,t:Ticket,p:Panel,id:string,add:boolean){
 }
 async function exportCase(i:any,c:Ctx,t:Ticket){
  managerOnly(c);
- const body=await latestTranscript(t.id);if(!body)err('Close the ticket first to create its archive.');
+ const body=await latestTranscript(t.id);if(!body)err('No archive yet. A TXT transcript is saved when voting ends or the ticket closes.');
  const snapshots=(await query('SELECT body,created_at FROM transcripts WHERE ticket_id=$1 ORDER BY id',[t.id])).rows;
  const complete=snapshots.map((x,n)=>'===== ARCHIVE '+(n+1)+' · '+x.created_at.toISOString()+' =====\n'+x.body).join('\n\n');
  const files=[{attachment:Buffer.from(complete),name:'appeal-'+ticketNumber(t.id)+'.txt'},{attachment:Buffer.from(await managementRecord(t)),name:'appeal-'+ticketNumber(t.id)+'-management.txt'}];
@@ -439,7 +439,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  case 'vote-end':{
  const r=await currentRound(t);if(!r||(r.status!=='open'&&!t.voting))err('No open vote.');
  if(!c.manager&&r!.started_by!==c.member.id)err('Only management or the person who started the vote can stop it.');
- await stopPoll(c,t,p,r!);await audit(t.id,c.member.id,'Stopped voting','Vote #'+r!.id);const delivered=await notifyReviewEnded(t);return reply(i,'Vote stopped','The poll was removed. Participant access was restored, and vote history is saved. Start another vote anytime.'+(delivered?'':' The appellant could not receive the review-completed DM.'));}
+ await requestVoteArchive(r!);await stopPoll(c,t,p,r!);await audit(t.id,c.member.id,'Stopped voting','Vote #'+r!.id);const delivered=await notifyReviewEnded(t);return reply(i,'Vote stopped','The poll was removed. Participant access was restored. The private TXT archive will be saved and uploaded to the configured archive channel. Start another vote anytime.'+(delivered?'':' The appellant could not receive the review-completed DM.'));}
  case 'recuse':{
  await query('INSERT INTO recusals(ticket_id,actor,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[t.id,c.member.id,s(i,'reason')]);
  const r=await currentRound(t);if(r?.status==='open'&&r.deadline.getTime()>Date.now()){await query('DELETE FROM votes WHERE round_id=$1 AND actor=$2',[r.id,c.member.id]);await refreshPoll(c,t,r);}
@@ -570,10 +570,42 @@ async function bindPrimaryOwner(){
  });
 }
 let sweepingVotes=false;
+async function requestVoteArchive(r:Round){
+ if(r.question&&r.message_id)await query('UPDATE rounds SET archive_requested_at=COALESCE(archive_requested_at,now()) WHERE id=$1',[r.id]);
+}
 async function sweepVotes(){if(sweepingVotes)return;sweepingVotes=true;try{
  const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN LATERAL (SELECT status,deadline,message_id,question FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.status='open' AND (r.status='open' AND (r.deadline<=now() OR (r.question IS NOT NULL AND r.message_id IS NULL)) OR (t.voting AND r.status<>'open')) LIMIT 100")).rows;
- for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);if(r.message_id&&r.deadline.getTime()<=Date.now())await notifyReviewEnded(t);}));}catch(e){console.warn('Vote recovery failed',x.id);}
+ for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);if(r.deadline.getTime()<=Date.now())await requestVoteArchive(r);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);if(r.message_id&&r.deadline.getTime()<=Date.now())await notifyReviewEnded(t);}));}catch(e){console.warn('Vote recovery failed',x.id);}
  }finally{sweepingVotes=false;}}
+let sweepingArchives=false;
+async function sweepVoteArchives(){
+ if(sweepingArchives)return;sweepingArchives=true;
+ try{
+ const pending=(await query("SELECT r.id AS round_id,t.id,t.guild_id FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE r.status='ended' AND r.archive_requested_at IS NOT NULL AND r.archive_uploaded_at IS NULL AND (r.archive_attempted_at IS NULL OR r.archive_attempted_at<now()-interval '5 minutes') ORDER BY r.archive_requested_at LIMIT 50")).rows;
+ for(const x of pending)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{
+  const g=client.guilds.cache.get(x.guild_id),t=await ticketById(x.guild_id,x.id);if(!g||!t)return;
+  const r=await one<Round&{archive_uploaded_at:Date|null}>("SELECT * FROM rounds WHERE id=$1 AND ticket_id=$2 AND status='ended' AND archive_requested_at IS NOT NULL",[x.round_id,t.id]);if(!r||r.archive_uploaded_at)return;
+  await query('UPDATE rounds SET archive_attempted_at=now() WHERE id=$1',[r.id]);
+  let body=(await one<{body:string}>('SELECT body FROM transcripts WHERE vote_round_id=$1',[r.id]))?.body;
+  const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[];
+  const reason=voteArchiveReason(r.id,r.options,votes,r.quorum,r.threshold);
+  if(!body){
+   let ch:TextChannel|null=null;
+   if(t.channel_id){try{ch=await getChannel(g,t,true);}catch(e){if(Number((e as any)?.code)!==10003)throw e;}}
+   body=ch?await collectTranscript(t,ch,reason,r.id):await collectMissingChannelTranscript(t,reason,r.id);
+   await audit(t.id,botId(),'Vote transcript saved','Vote #'+r.id);
+  }
+  const cfg=await config(g.id);if(!cfg.archive_channel)return;
+  const c:Ctx={g,member:await g.members.fetchMe(),cfg,manager:true,tier:'owner'},ar=await privateArchiveChannel(c,cfg.archive_channel);
+  if(ar.id===t.channel_id)err('Archive channel cannot be the original ticket channel.');
+  // A deterministic nonce protects against duplicate sends during transient Discord retries.
+  const nonce='vote-'+r.id;
+  await ar.send({...withFiles(card('Archived appeal #'+ticketNumber(t.id)+' · Vote #'+r.id,'Vote completed. The TXT snapshot is saved. '+(t.verdict?'Verdict: '+label(t.verdict):'Management can still finalize the verdict.')), [{attachment:Buffer.from(body),name:'appeal-'+ticketNumber(t.id)+'-vote-'+r.id+'.txt'}]),flags:v2,nonce,enforceNonce:true} as any);
+  await query('UPDATE rounds SET archive_uploaded_at=now() WHERE id=$1',[r.id]);
+  await audit(t.id,botId(),'Vote transcript uploaded','Vote #'+r.id);
+ }));}catch(e){console.warn('Vote archive pending retry',x.round_id,(e as any)?.code??'unavailable');}
+ }finally{sweepingArchives=false;}
+}
 let sweepingWorkflow=false;
 async function sweepWorkflow(){
  if(sweepingWorkflow)return;sweepingWorkflow=true;
@@ -615,7 +647,7 @@ async function refreshActivePolls(){
  for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open'||!t.voting)return;const r=await currentRound(t);if(!r||r.status!=='open'||r.deadline.getTime()<=Date.now())return;const c:Ctx={g,member:await g.members.fetchMe(),cfg:await config(g.id),manager:true,tier:'owner'};await refreshPoll(c,t,r);}));}catch{console.warn('Active poll refresh failed',x.id);}
 }
 client.once('clientReady',async()=>{
- try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void refreshActivePolls().catch(console.warn);void sweepVotes().catch(console.warn);setInterval(()=>void sweepVotes().catch(console.warn),5000).unref();setInterval(()=>void sweepWorkflow().catch(console.warn),60000).unref();void sweepWorkflow().catch(console.warn);}
+ try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void refreshActivePolls().catch(console.warn);void sweepVotes().then(sweepVoteArchives).catch(console.warn);setInterval(()=>void sweepVotes().then(sweepVoteArchives).catch(console.warn),5000).unref();setInterval(()=>void sweepWorkflow().catch(console.warn),60000).unref();void sweepWorkflow().catch(console.warn);}
  catch(e){console.error('Command registration failed',e);process.exit(1);}
 });
 client.on('error',e=>console.error('Discord client error',e.name));

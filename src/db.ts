@@ -28,6 +28,11 @@ export async function init(){
  ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS workflow jsonb NOT NULL DEFAULT '{}';
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS waiting_since timestamptz;
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS inactivity_warned_at timestamptz;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_requested_at timestamptz;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_attempted_at timestamptz;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS archive_uploaded_at timestamptz;
+ ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS vote_round_id bigint REFERENCES rounds(id);
+ CREATE UNIQUE INDEX IF NOT EXISTS one_vote_transcript ON transcripts(vote_round_id);
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS reminded_for timestamptz;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS overdue_notified_at timestamptz;
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS verdict_by text;

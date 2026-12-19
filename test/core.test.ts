@@ -90,3 +90,12 @@ test('appellant timeframe notice includes an exact localizable deadline and neve
  const notice=appealTimingNotice('12',deadline);assert.match(notice.body,/appeal #0012/);assert.ok(notice.body.includes('<t:'+ts+':F>'));assert.ok(notice.body.includes('<t:'+ts+':R>'));assert.match(notice.body,/expect a response/);assert.doesNotMatch(notice.body,/vot(?:e|ing)|unban|voter/i);
  assert.match(appealTimingNotice('12',deadline,true).title,/updated/i);
 });
+
+test('vote archive records labeled tallies without treating recommendation as verdict',async()=>{
+ const {voteArchiveReason}=await import('../src/core.js');
+ const options={accept:'Unban',deny:'Keep ban'};
+ const decisive=voteArchiveReason('3',options,[{choice:'accept'},{choice:'accept'}],2,51);
+ assert.match(decisive,/Vote #3 ended/);assert.match(decisive,/Unban: 2/);assert.match(decisive,/Recommendation: Unban/);assert.match(decisive,/not an automatic verdict/);
+ assert.match(voteArchiveReason('4',options,[{choice:'accept'}],2,51),/No majority \/ quorum/);
+ assert.match(voteArchiveReason('5',options,[{choice:'accept'},{choice:'deny'}],2,51),/No majority \/ quorum/);
+});

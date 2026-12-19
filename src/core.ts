@@ -63,3 +63,8 @@ export function appealTimingNotice(ticketId:string,deadline:Date,updated=false){
   body:'Your appeal #'+ticketNumber(ticketId)+' is being reviewed. You can expect a response by **<t:'+unix+':F>** (<t:'+unix+':R>).\n\nYour ticket is temporarily unavailable while the review takes place. We will notify you if the timeframe changes.'
  };
 }
+
+export function voteArchiveReason(roundId:string,options:PollOptions|null,votes:{choice:string}[],quorum:number,threshold:number){
+ const result=tally(votes,quorum,threshold),displayed=displayedPollOptions(options);
+ return 'Vote #'+roundId+' ended. '+Object.entries(displayed).map(([k,v])=>v+': '+result.counts[k as Choice]).join(' | ')+'. Recommendation: '+(result.recommendation?(displayed[result.recommendation]||label(result.recommendation)):'No majority / quorum; management review required')+'. This is a vote-end snapshot, not an automatic verdict.';
+}

@@ -24,25 +24,25 @@ async function saveAttachment(t:Ticket,a:{id:string;name:string|null;url:string;
  await query('INSERT INTO archive_files(ticket_id,attachment_id,filename,disk_path,size,error) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(ticket_id,attachment_id) DO UPDATE SET disk_path=EXCLUDED.disk_path,error=EXCLUDED.error',[t.id,a.id,a.name||'attachment',path,a.size,error]);
  return path?'Archived: '+a.name:'Not downloaded: '+a.name+' ('+error+')';
 }
-export async function collectTranscript(t:Ticket,ch:TextChannel,reason:string){
+export async function collectTranscript(t:Ticket,ch:TextChannel,reason:string,roundId?:string){
  const messages:Message[]=[];let before:string|undefined;
  for(;;){const batch=await ch.messages.fetch({limit:100,before});if(!batch.size)break;messages.push(...batch.values());before=batch.last()!.id;if(batch.size<100)break;}
  messages.reverse();
- const lines=['APPEAL #'+ticketNumber(t.id),'Guild: '+t.guild_id,'Appellant: '+t.owner_id,'Opened: '+t.created_at.toISOString(),'Closing reason: '+reason,'Original answer: '+t.answer,'','MESSAGES (visible history)'];
+ const lines=['APPEAL #'+ticketNumber(t.id),'Guild: '+t.guild_id,'Appellant: '+t.owner_id,'Opened: '+t.created_at.toISOString(),(roundId?'Archive reason: ':'Closing reason: ')+reason,'Original answer: '+t.answer,'','MESSAGES (visible history)'];
  for(const m of messages){
   lines.push('','['+m.createdAt.toISOString()+'] '+m.author.tag+' ('+m.author.id+')'+(m.editedAt?' [edited '+m.editedAt.toISOString()+']':'')+': '+m.content);
   if(m.author.bot&&m.components.length)lines.push('Components: '+JSON.stringify(m.components.map(c=>c.toJSON())));
   for(const a of m.attachments.values())lines.push(await saveAttachment(t,a));
   if(m.reference?.messageId)lines.push('Reply to: '+m.reference.messageId);
  }
- return saveTranscript(t,lines.join('\n'));
+ return saveTranscript(t,lines.join('\n'),roundId);
 }
 export function missingChannelTranscript(t:Ticket,reason:string){
  return ['APPEAL #'+ticketNumber(t.id),'PARTIAL ARCHIVE — DISCORD CHANNEL NO LONGER EXISTS','Guild: '+t.guild_id,'Appellant: '+t.owner_id,'Opened: '+t.created_at.toISOString(),'Closing reason: '+reason,'Original answer: '+t.answer,'','Discord message history could not be recovered. Previously saved archives and confidential management records remain available.'].join('\n');
 }
-export async function collectMissingChannelTranscript(t:Ticket,reason:string){return saveTranscript(t,missingChannelTranscript(t,reason));}
-async function saveTranscript(t:Ticket,body:string){
- await query('INSERT INTO transcripts(ticket_id,body) VALUES($1,$2)',[t.id,body]);
+export async function collectMissingChannelTranscript(t:Ticket,reason:string,roundId?:string){return saveTranscript(t,missingChannelTranscript(t,reason),roundId);}
+async function saveTranscript(t:Ticket,body:string,roundId?:string){
+ await query('INSERT INTO transcripts(ticket_id,body,vote_round_id) VALUES($1,$2,$3) ON CONFLICT(vote_round_id) DO NOTHING',[t.id,body,roundId??null]);
  const dir=join(root,t.guild_id,t.id);await mkdir(dir,{recursive:true});
  const path=join(dir,'appeal-'+ticketNumber(t.id)+'.txt');
  await writeFile(path+'.tmp',body,'utf8');await rename(path+'.tmp',path);
