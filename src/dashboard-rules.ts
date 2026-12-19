@@ -33,7 +33,12 @@ export function validateSettings(v:any){
  for(const k of Object.keys(messageDefaults)){const t=v.message_templates?.[k];if(t!==undefined)templates[k]=stringField(t,k,150);}
  const command_roles:Record<string,string[]>={};
  for(const k of restrictedCommands){const ids=v.command_roles?.[k];if(ids!==undefined)command_roles[k]=roleIds(ids);}
- return {manager_roles:roleIds(v.manager_roles),archive_channel:v.archive_channel?snowflake(v.archive_channel):null,archive_category:v.archive_category?snowflake(v.archive_category):null,quorum:numberField(v.quorum,'Quorum',1,1000),threshold:numberField(v.threshold,'Majority',51,100),vote_hours:numberField(v.vote_hours,'Vote duration',1,168),message_templates:templates,command_roles};
+ const decision_templates:Record<string,string>={};
+ for(const k of ['accept','reduce','deny'])if(v.decision_templates?.[k]!==undefined)decision_templates[k]=stringField(v.decision_templates[k],k,3000,true);
+ const w=v.workflow??{},warn_hours=numberField(w.warn_hours??24,'Warning delay',1,720),close_hours=numberField(w.close_hours??48,'Closing delay',2,1440);
+ if(close_hours<=warn_hours)fail('Closing delay must exceed warning delay.');
+ const workflow={inactivity:w.inactivity===true,warn_hours,close_hours,reminder_minutes:numberField(w.reminder_minutes??30,'Deadline reminder',0,1440)};
+ return {decision_templates,workflow,manager_roles:roleIds(v.manager_roles),archive_channel:v.archive_channel?snowflake(v.archive_channel):null,archive_category:v.archive_category?snowflake(v.archive_category):null,quorum:numberField(v.quorum,'Quorum',1,1000),threshold:numberField(v.threshold,'Majority',51,100),vote_hours:numberField(v.vote_hours,'Vote duration',1,168),message_templates:templates,command_roles};
 }
 
 export function coOwnerIds(cfg:Config){return cfg.co_owner_ids??(cfg.co_owner_id?[cfg.co_owner_id]:[]);}

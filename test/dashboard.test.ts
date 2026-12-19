@@ -83,3 +83,11 @@ test('multiple co-owners preserve existing access and owner precedence',async()=
  assert.equal(managementTier(a,owner,false,[],{...next,co_owner_ids:[b]}),'reviewer');
  assert.equal(canOverrideVerdict(b,owner,owner,owner),false);
 });
+
+test('workflow configuration validates delays and filters decision templates',()=>{
+ const v=validateSettings({...cfg,decision_templates:{accept:'Welcome back',deny:'Not eligible',other:'ignore'},workflow:{inactivity:true,warn_hours:12,close_hours:24,reminder_minutes:15}});
+ assert.deepEqual(v.decision_templates,{accept:'Welcome back',deny:'Not eligible'});
+ assert.deepEqual(v.workflow,{inactivity:true,warn_hours:12,close_hours:24,reminder_minutes:15});
+ assert.throws(()=>validateSettings({...cfg,workflow:{warn_hours:24,close_hours:12}}));
+ assert.equal(validateSettings(cfg).workflow.inactivity,false);
+});

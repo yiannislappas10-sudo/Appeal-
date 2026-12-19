@@ -254,14 +254,14 @@ async function reopenCase(i:any,c:Ctx,t:Ticket,p:Panel){
  const previousActor=t.verdict_by||(t.verdict?(await one<{actor:string}>("SELECT actor FROM audit WHERE ticket_id=$1 AND action='Verdict' ORDER BY id DESC LIMIT 1",[t.id]))?.actor:null);
  if(!canOverrideVerdict(c.member.id,c.g.ownerId,previousActor,c.cfg.primary_owner_id))err('Only the owner can reopen a ticket with an owner verdict.');
  const previousRound=await currentRound(t);if(previousRound&&(previousRound.message_id||t.voting))await stopPoll(c,t,p,previousRound,false);
- const next={...t,status:'open',locked:false,waiting:false,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null};
+ const next={...t,status:'open',locked:false,waiting:false,waiting_since:null,inactivity_warned_at:null,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null};
  let ch=t.channel_id?await c.g.channels.fetch(t.channel_id).catch(()=>null):null;
  if(ch?.type!==ChannelType.GuildText){
   const created=await c.g.channels.create({name:channelName(next),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),next,p,c.cfg.manager_roles,coOwnerIds(c.cfg),c.cfg.primary_owner_id),topic:'Reopened appeal #'+ticketNumber(t.id)});
-  try{const msg=await created.send({...header(next,p),flags:v2} as any);await patch<Ticket>('tickets','id',t.id,{channel_id:created.id,header_id:msg.id,status:'open',locked:false,waiting:false,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});ch=created;}catch(e){await created.delete().catch(()=>{});throw e;}
+  try{const msg=await created.send({...header(next,p),flags:v2} as any);await patch<Ticket>('tickets','id',t.id,{channel_id:created.id,header_id:msg.id,status:'open',locked:false,waiting:false,waiting_since:null,inactivity_warned_at:null,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});ch=created;}catch(e){await created.delete().catch(()=>{});throw e;}
  }else{
  await ch.setParent(p.category_id,{lockPermissions:false});await sync(c,next,p);
- try{await patch<Ticket>('tickets','id',t.id,{status:'open',locked:false,waiting:false,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});}catch(e){await sync(c,t,p).catch(()=>{});throw e;}
+ try{await patch<Ticket>('tickets','id',t.id,{status:'open',locked:false,waiting:false,waiting_since:null,inactivity_warned_at:null,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});}catch(e){await sync(c,t,p).catch(()=>{});throw e;}
  }
  await audit(t.id,c.member.id,'Reopened',t.verdict?'Previous verdict: '+t.verdict+'; reason: '+(t.verdict_reason||'None'):'No previous verdict');
  await client.users.send(t.owner_id,{...card('Appeal reopened','Your appeal #'+ticketNumber(t.id)+' is open again in <#'+ch.id+'>.'),flags:v2} as any).catch(()=>{});
@@ -286,7 +286,7 @@ async function removePoll(c:Ctx,t:Ticket,r:Round){
 async function stopPoll(c:Ctx,t:Ticket,p:Panel,r:Round,restore=true){
  await removePoll(c,t,r);
  await query("UPDATE rounds SET status='ended',ended_at=COALESCE(ended_at,now()) WHERE id=$1",[r.id]);
- if(t.voting&&restore&&t.status==='open'){await sync(c,{...t,voting:false},p);await patch<Ticket>('tickets','id',t.id,{voting:false});}
+ if(t.voting&&restore&&t.status==='open'){await sync(c,{...t,voting:false},p);await patch<Ticket>('tickets','id',t.id,{voting:false,...(t.waiting?{waiting_since:new Date(),inactivity_warned_at:null}:{})});}
  else if(t.voting&&!restore){await patch<Ticket>('tickets','id',t.id,{voting:false});}
  await query('UPDATE rounds SET message_id=NULL WHERE id=$1',[r.id]);
 }
@@ -401,13 +401,13 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  case 'add':case 'remove':{
  const id=value?parseIds(value)[0]:i.options.getUser('member',true).id;if(!id)err('User ID required.');await addRemove(c,t,p,id,cmd==='add');break;}
  case 'lock':case 'unlock':
- await setTicket(c,t,p,{locked:cmd==='lock'},cmd==='lock'?'Locked':'Unlocked');break;
+ await setTicket(c,t,p,{locked:cmd==='lock',...(cmd==='unlock'&&t.waiting?{waiting_since:new Date(),inactivity_warned_at:null}:{})},cmd==='lock'?'Locked':'Unlocked');break;
  case 'respond':{
  if(t.voting)err('Stop voting before responding to the appellant.');
  if(p.require_claim&&t.claimed_by!==c.member.id&&!c.manager)err('Claim the ticket before responding.');
  const message=value??s(i,'message')!;
  await (await getChannel(c.g,t)).send({...card(messageTemplate(c.cfg,'response_title',{reviewer:escapeText(c.member.displayName),case:ticketNumber(t.id)}),escapeText(message)),flags:v2} as any);
- await setTicket(c,t,p,{waiting:true},'Responded',message);break;}
+ await setTicket(c,t,p,{waiting:true,waiting_since:new Date(),inactivity_warned_at:null},'Responded',message);break;}
  case 'rename':await setTicket(c,t,p,{custom_name:value??s(i,'name')},'Renamed',value??s(i,'name')!);break;
  case 'priority':await setTicket(c,t,p,{priority:s(i,'level')},'Priority',s(i,'level')!);break;
  case 'escalate':await setTicket(c,t,p,{escalated:true},'Escalated',s(i,'reason')!);break;
@@ -529,7 +529,7 @@ client.on('messageCreate',async m=>{
  const t=await one<Ticket>("SELECT * FROM tickets WHERE guild_id=$1 AND channel_id=$2 AND owner_id=$3 AND status='open' AND waiting=true",[m.guildId,m.channelId,m.author.id]);
  if(!t)return;
  await serial('ticket:'+t.id,async()=>{const latest=await ticketById(m.guildId!,t.id);if(!latest||!latest.waiting||latest.status!=='open')return;
- const updated=await patch<Ticket>('tickets','id',t.id,{waiting:false});
+ const updated=await patch<Ticket>('tickets','id',t.id,{waiting:false,waiting_since:null,inactivity_warned_at:null});
  const p=await getPanel(m.guildId!,t.panel_id);const ch=await getChannel(m.guild!,updated);
  await ch.setName(channelName(updated)).catch(()=>{});if(updated.header_id)await ch.messages.edit(updated.header_id,{...header(updated,p),flags:v2} as any).catch(()=>{});
  });
@@ -574,12 +574,48 @@ async function sweepVotes(){if(sweepingVotes)return;sweepingVotes=true;try{
  const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN LATERAL (SELECT status,deadline,message_id,question FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.status='open' AND (r.status='open' AND (r.deadline<=now() OR (r.question IS NOT NULL AND r.message_id IS NULL)) OR (t.voting AND r.status<>'open')) LIMIT 100")).rows;
  for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);if(r.message_id&&r.deadline.getTime()<=Date.now())await notifyReviewEnded(t);}));}catch(e){console.warn('Vote recovery failed',x.id);}
  }finally{sweepingVotes=false;}}
+let sweepingWorkflow=false;
+async function sweepWorkflow(){
+ if(sweepingWorkflow)return;sweepingWorkflow=true;
+ try{
+ const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN guild_settings s ON s.guild_id=t.guild_id LEFT JOIN LATERAL (SELECT * FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.status='open' AND t.verdict IS NULL AND ((t.waiting AND NOT t.voting AND NOT t.locked AND s.workflow->>'inactivity'='true' AND (t.waiting_since IS NULL OR t.inactivity_warned_at IS NULL AND t.waiting_since<=now()-COALESCE((s.workflow->>'warn_hours')::int,24)*interval '1 hour' OR t.inactivity_warned_at IS NOT NULL AND t.inactivity_warned_at<=now()-interval '1 hour' AND t.waiting_since<=now()-COALESCE((s.workflow->>'close_hours')::int,48)*interval '1 hour')) OR (r.question IS NOT NULL AND (r.status='open' AND r.deadline>now() AND r.deadline<=now()+COALESCE((s.workflow->>'reminder_minutes')::int,30)*interval '1 minute' AND r.reminded_for IS DISTINCT FROM r.deadline OR r.deadline<=now() AND r.deadline>now()-interval '1 day' AND (r.status='open' OR r.ended_at>=r.deadline) AND r.overdue_notified_at IS NULL))) ORDER BY t.id LIMIT 200")).rows;
+ for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{
+ const g=client.guilds.cache.get(x.guild_id),t=await ticketById(x.guild_id,x.id);if(!g||!t||t.status!=='open')return;
+ const cfg=await config(g.id),w=cfg.workflow,p=await getPanel(g.id,t.panel_id),now=Date.now(),r=await currentRound(t);
+ if(r&&!t.verdict){
+ const before=(w?.reminder_minutes??30)*60000;
+ const expired=r.deadline.getTime()<=now;
+ const row=await one<{reminded_for:Date|null;overdue_notified_at:Date|null}>("SELECT reminded_for,overdue_notified_at FROM rounds WHERE id=$1 AND question IS NOT NULL AND (status='open' OR ended_at>=deadline)",[r.id]);
+ if(row&&((!expired&&r.status==='open'&&before>0&&r.deadline.getTime()-now<=before&&row.reminded_for?.getTime()!==r.deadline.getTime())||(expired&&now-r.deadline.getTime()<86400000&&!row.overdue_notified_at))){
+ const ids=[...new Set([t.claimed_by||r.started_by,cfg.primary_owner_id||g.ownerId])].filter(id=>id!==t.owner_id&&!t.participants.includes(id));
+ let delivered=0;for(const id of ids){const m=await g.members.fetch(id).catch(()=>null);if(!m||m.user.bot)continue;const roles=[...m.roles.cache.keys()],manager=managementTier(id,g.ownerId,m.permissions.has(P.Administrator),roles,cfg)!=='reviewer';if(!canReview(manager,roles,p.staff_roles,id,t.owner_id))continue;
+ await client.users.send(id,{content:'Appeal #'+ticketNumber(t.id)+(expired?' has reached its review deadline. Please finalize the decision.':' review deadline: <t:'+Math.floor(r.deadline.getTime()/1000)+':R>. Please finish reviewing.'),allowedMentions:{parse:[]}}).then(()=>{delivered++;}).catch(()=>{});}
+ await query(expired?'UPDATE rounds SET overdue_notified_at=now() WHERE id=$1':'UPDATE rounds SET reminded_for=deadline WHERE id=$1',[r.id]);
+ await audit(t.id,botId(),expired?'Review deadline reached':'Deadline reminder',delivered+' staff DMs delivered');
+ }}
+ if(!w?.inactivity||!t.waiting||t.voting||t.verdict||t.locked)return;
+ if(!t.waiting_since){await patch<Ticket>('tickets','id',t.id,{waiting_since:new Date(),inactivity_warned_at:null});return;}
+ const age=now-t.waiting_since.getTime(),close=(w.close_hours??48)*3600000;
+ if(!t.inactivity_warned_at&&age>=(w.warn_hours??24)*3600000){
+ const remaining=Math.max(3600000,close-age),notice='Your appeal is waiting for your response. Please reply in the ticket before <t:'+Math.ceil((now+remaining)/1000)+':F> to avoid automatic closure due to inactivity.';
+ await (await getChannel(g,t)).send({content:'<@'+t.owner_id+'> '+notice,allowedMentions:{users:[t.owner_id]}});
+ await patch<Ticket>('tickets','id',t.id,{inactivity_warned_at:new Date()});
+ await client.users.send(t.owner_id,{content:notice,allowedMentions:{parse:[]}}).catch(()=>{});
+ await audit(t.id,botId(),'Inactivity warning');return;
+ }
+ if(t.inactivity_warned_at&&age>=close&&now-t.inactivity_warned_at.getTime()>=3600000){
+ const c:Ctx={g,member:await g.members.fetchMe(),cfg,manager:true,tier:'owner'};
+ await closeCase({reply:async()=>{},editReply:async()=>{},deferred:true},c,t,p,'Closed automatically because the appellant did not respond after an inactivity warning.');
+ }
+ }));}catch(e){console.warn('Appeal workflow check failed',x.id);}
+ }finally{sweepingWorkflow=false;}
+}
 async function refreshActivePolls(){
  const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN rounds r ON r.ticket_id=t.id WHERE t.status='open' AND t.voting AND r.status='open' AND r.deadline>now() AND r.message_id IS NOT NULL")).rows;
  for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open'||!t.voting)return;const r=await currentRound(t);if(!r||r.status!=='open'||r.deadline.getTime()<=Date.now())return;const c:Ctx={g,member:await g.members.fetchMe(),cfg:await config(g.id),manager:true,tier:'owner'};await refreshPoll(c,t,r);}));}catch{console.warn('Active poll refresh failed',x.id);}
 }
 client.once('clientReady',async()=>{
- try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void refreshActivePolls().catch(console.warn);void sweepVotes().catch(console.warn);setInterval(()=>void sweepVotes().catch(console.warn),5000).unref();}
+ try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void refreshActivePolls().catch(console.warn);void sweepVotes().catch(console.warn);setInterval(()=>void sweepVotes().catch(console.warn),5000).unref();setInterval(()=>void sweepWorkflow().catch(console.warn),60000).unref();void sweepWorkflow().catch(console.warn);}
  catch(e){console.error('Command registration failed',e);process.exit(1);}
 });
 client.on('error',e=>console.error('Discord client error',e.name));
@@ -628,7 +664,8 @@ const webHandlers:DashboardContext<Ctx>={
   const result=round?tally(votes as any,round.quorum,round.threshold):null;
   const active=round?.status==='open'&&round.deadline.getTime()>Date.now();
   const archive=c.manager?await one('SELECT 1 FROM transcripts WHERE ticket_id=$1 LIMIT 1',[t.id]):null;
-  return {ticket:t,panel:{title:p.title},round:round?{...round,active}:null,result:result?{...result,recommendation:active?null:result.recommendation}:null,opinions:opinions.map((o,n)=>({actor:c.manager?o.actor:'Reviewer '+(n+1),body:o.body,at:o.at})),votes:c.manager?votes:[],ownVote:votes.find(v=>v.actor===c.member.id)??null,notes:noteRows,audit:events,hasArchive:!!archive,attachments:c.manager?(await query('SELECT attachment_id,filename,size,error FROM archive_files WHERE ticket_id=$1',[t.id])).rows:[]};
+  const previousAppeals=c.manager?(await query("SELECT id,status,verdict,created_at FROM tickets WHERE guild_id=$1 AND owner_id=$2 AND id<>$3 AND status NOT IN ('failed','pending') AND (NOT voting OR (owner_id<>$4 AND NOT ($4=ANY(participants)))) AND (owner_id<>$4 OR $5::boolean) ORDER BY id DESC LIMIT 50",[t.guild_id,t.owner_id,t.id,c.member.id,c.tier==='owner'])).rows:[];
+  return {previousAppeals,ticket:t,panel:{title:p.title},round:round?{...round,active}:null,result:result?{...result,recommendation:active?null:result.recommendation}:null,opinions:opinions.map((o,n)=>({actor:c.manager?o.actor:'Reviewer '+(n+1),body:o.body,at:o.at})),votes:c.manager?votes:[],ownVote:votes.find(v=>v.actor===c.member.id)??null,notes:noteRows,audit:events,hasArchive:!!archive,attachments:c.manager?(await query('SELECT attachment_id,filename,size,error FROM archive_files WHERE ticket_id=$1',[t.id])).rows:[]};
  },
  async savePanel(c,id,body){
   managerOnly(c);return serial('config:'+c.g.id,async()=>{
@@ -664,7 +701,7 @@ const webHandlers:DashboardContext<Ctx>={
  async saveSettings(c,body){
   managerOnly(c);return serial('config:'+c.g.id,async()=>{
    const current=await webContext(c.g.id,c.member.id);if(!current?.manager)err('Management access revoked.');c=current!;
-   const old=await config(c.g.id);const validated=validateSettings(body);
+   const old=await config(c.g.id);const validated=validateSettings({...body,decision_templates:body.decision_templates??old.decision_templates,workflow:body.workflow??old.workflow});
    const submitted=body.co_owner_ids===undefined?coOwnerIds(old):body.co_owner_ids;
    const ownerChanged=JSON.stringify(Array.isArray(submitted)?[...submitted].sort():submitted)!==JSON.stringify([...coOwnerIds(old)].sort());if(ownerChanged&&c.tier!=='owner')err('Only the server owner can appoint or remove co-owners.');
    const co_owner_ids=ownerChanged?await validateCoOwners(c,submitted):coOwnerIds(old);

@@ -2,9 +2,9 @@ import type {Builder} from './panel-builder.js';
 import pg from 'pg';
 const {Pool}=pg;
 export const pool = new Pool({connectionString: process.env.DATABASE_URL, max:5});
-export type Config={guild_id:string; manager_roles:string[]; co_owner_id?:string|null; co_owner_ids?:string[]|null; primary_owner_id?:string|null; archive_channel:string|null; archive_category:string|null; quorum:number; threshold:number; vote_hours:number; message_templates?:Record<string,string>; command_roles?:Record<string,string[]>;};
+export type Config={guild_id:string; manager_roles:string[]; co_owner_id?:string|null; co_owner_ids?:string[]|null; primary_owner_id?:string|null; archive_channel:string|null; archive_category:string|null; quorum:number; threshold:number; vote_hours:number; message_templates?:Record<string,string>; command_roles?:Record<string,string[]>; decision_templates?:Record<string,string>; workflow?:{inactivity:boolean; warn_hours:number; close_hours:number; reminder_minutes:number};};
 export type Panel={id:string; guild_id:string; title:string; description:string; button_label:string; color:number; welcome:string; question:string; category_id:string; staff_roles:string[]; max_open:number; cooldown:number; require_claim:boolean; channel_id:string|null; message_id:string|null; active:boolean; image_url?:string|null; channel_prefix?:string; builder?:Builder|null;};
-export type Ticket={id:string; guild_id:string; panel_id:string; owner_id:string; channel_id:string|null; header_id:string|null; status:string; claimed_by:string|null; participants:string[]; locked:boolean; waiting:boolean; escalated:boolean; priority:string; custom_name:string|null; answer:string; route_label?:string|null; route_category?:string|null; close_reason:string|null; verdict:string|null; verdict_by?:string|null; voting?:boolean; verdict_reason:string|null; created_at:Date; closed_at:Date|null;};
+export type Ticket={id:string; guild_id:string; panel_id:string; owner_id:string; channel_id:string|null; header_id:string|null; status:string; claimed_by:string|null; participants:string[]; locked:boolean; waiting:boolean; waiting_since?:Date|null; inactivity_warned_at?:Date|null; escalated:boolean; priority:string; custom_name:string|null; answer:string; route_label?:string|null; route_category?:string|null; close_reason:string|null; verdict:string|null; verdict_by?:string|null; voting?:boolean; verdict_reason:string|null; created_at:Date; closed_at:Date|null;};
 export const query=(sql:string,params:unknown[]=[])=>pool.query(sql,params);
 export const one=async<T>(sql:string,params:unknown[]=[]):Promise<T|undefined> => (await query(sql,params)).rows[0] as T|undefined;
 export async function init(){
@@ -24,6 +24,12 @@ export async function init(){
  ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS co_owner_id text;
  ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS co_owner_ids text[];
  ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS primary_owner_id text;
+ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS decision_templates jsonb NOT NULL DEFAULT '{}';
+ ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS workflow jsonb NOT NULL DEFAULT '{}';
+ ALTER TABLE tickets ADD COLUMN IF NOT EXISTS waiting_since timestamptz;
+ ALTER TABLE tickets ADD COLUMN IF NOT EXISTS inactivity_warned_at timestamptz;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS reminded_for timestamptz;
+ ALTER TABLE rounds ADD COLUMN IF NOT EXISTS overdue_notified_at timestamptz;
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS verdict_by text;
  ALTER TABLE tickets ADD COLUMN IF NOT EXISTS voting boolean NOT NULL DEFAULT false;
  ALTER TABLE rounds ADD COLUMN IF NOT EXISTS question text;
