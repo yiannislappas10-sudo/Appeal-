@@ -4,7 +4,7 @@ import {getBuilder} from './panel-builder.js';
 import {Client,GatewayIntentBits,PermissionFlagsBits as P,ChannelType,MessageFlags,ButtonStyle,ModalBuilder,TextInputBuilder,TextInputStyle,ActionRowBuilder, type GuildMember,type Guild,type TextChannel} from 'discord.js';
 import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type Panel,type Ticket,type Config} from './db.js';
 import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
-import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices,pollOptions,displayedPollOptions,type PollOptions,type Choice} from './core.js';
+import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices,pollOptions,pollMinutes,displayedPollOptions,type PollOptions,type Choice} from './core.js';
 import {commands,commandAction} from './commands.js';
 import {startDashboard,type DashboardContext} from './dashboard.js';
 import {messageTemplate,validatePanel,validateSettings,checkCommandRole,managementTier,canOverrideVerdict,snowflake,ownerGuild,canManageCase,coOwnerIds} from './dashboard-rules.js';
@@ -272,9 +272,9 @@ async function currentRound(t:Ticket){return one<Round>('SELECT * FROM rounds WH
 const pollLabel=(r:Round,k:string)=>displayedPollOptions(r.options)[k as Choice]||label(k);
 async function pollPayload(t:Ticket,r:Round){
  const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[],result=tally(votes,r.quorum,r.threshold),options=Object.entries(displayedPollOptions(r.options));
- return card('Vote #'+r.id,escapeText(r.question||'Should this appeal be accepted?')+'\n\n'+options.map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice]).join('\n')+'\n\n'+result.total+' vote'+(result.total===1?'':'s'),[row(...options.map(([k,v])=>button('poll:'+k+':'+t.id+':'+r.id,v,k==='accept'?ButtonStyle.Success:k==='deny'?ButtonStyle.Danger:ButtonStyle.Secondary))),row(button('poll:stop:'+t.id+':'+r.id,'Stop vote'))]);
+ return card('Vote #'+r.id,escapeText(r.question||'Should this appeal be accepted?')+'\n\n'+options.map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice]).join('\n')+'\n\n'+result.total+' vote'+(result.total===1?'':'s')+' · Ends <t:'+Math.floor(r.deadline.getTime()/1000)+':R>',[row(...options.map(([k,v])=>button('poll:'+k+':'+t.id+':'+r.id,v,k==='accept'?ButtonStyle.Success:k==='deny'?ButtonStyle.Danger:ButtonStyle.Secondary))),row(button('poll:time:'+t.id+':'+r.id,'Edit time'),button('poll:stop:'+t.id+':'+r.id,'Stop vote'))]);
 }
-async function refreshPoll(c:Ctx,t:Ticket,r:Round){if(!r.message_id)return;try{const ch=await getChannel(c.g,t);await ch.messages.edit(r.message_id,{...await pollPayload(t,r),flags:v2} as any);}catch{console.warn('Poll refresh failed',r.id);}}
+async function refreshPoll(c:Ctx,t:Ticket,r:Round){if(!r.message_id)return false;try{const ch=await getChannel(c.g,t);await ch.messages.edit(r.message_id,{...await pollPayload(t,r),flags:v2} as any);return true;}catch{console.warn('Poll refresh failed',r.id);return false;}}
 async function removePoll(c:Ctx,t:Ticket,r:Round){
  if(!r.question&&!r.message_id)return;
  let ch:TextChannel;try{ch=await getChannel(c.g,t,true);}catch(e){if(Number((e as any)?.code)===10003||!t.channel_id)return;throw e;}
@@ -294,7 +294,7 @@ async function voteResults(i:any,c:Ctx,t:Ticket){
  const r=await currentRound(t);if(!r)err('No vote has been started.');
  const votes=(await query('SELECT actor,choice,reason,at FROM votes WHERE round_id=$1 ORDER BY at',[r!.id])).rows as {actor:string;choice:string;reason:string;at:Date}[];
  const result=tally(votes,r!.quorum,r!.threshold),status=r!.status==='open'&&r!.deadline.getTime()>Date.now()?'Open':'Stopped';
- const body=[escapeText(r!.question||'Appeal vote'),status,...Object.entries(displayedPollOptions(r!.options)).map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice])].join('\n');
+ const body=[escapeText(r!.question||'Appeal vote'),status+(status==='Open'?' · Ends <t:'+Math.floor(r!.deadline.getTime()/1000)+':R>':''),...Object.entries(displayedPollOptions(r!.options)).map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice])].join('\n');
  const files=c.manager?[{attachment:Buffer.from(votes.map(v=>v.actor+' | '+pollLabel(r!,v.choice)+' | '+v.at.toISOString()+'\n'+v.reason).join('\n\n')||'No votes'),name:'vote-'+r!.id+'-voters.txt'}]:[];
  return reply(i,'Vote #'+r!.id,body+(c.manager?'\n**Voters:** '+(votes.slice(0,35).map(v=>'<@'+v.actor+'> — '+escapeText(pollLabel(r!,v.choice))).join(', ')||'None'):''),[],files);
 }
@@ -302,15 +302,15 @@ async function startPoll(i:any,c:Ctx,t:Ticket,p:Panel){
  if(t.owner_id===c.member.id||t.participants.includes(c.member.id)||!c.manager&&t.claimed_by!==c.member.id)err('The assigned reviewer or management must start the vote.');
  const prev=await currentRound(t);if(prev?.status==='open'&&prev.deadline.getTime()>Date.now())err('A vote is already open.');
  if(prev&&(prev.status==='open'||t.voting)){await stopPoll(c,t,p,prev);t=(await ticketById(c.g.id,t.id))!;}
- const form=pollOptions({question:s(i,'question'),accept:s(i,'accept'),deny:s(i,'deny'),reduce:s(i,'reduce')});
+ const form=pollOptions({question:s(i,'question'),accept:s(i,'accept'),deny:s(i,'deny'),reduce:s(i,'reduce')});const minutes=pollMinutes(s(i,'duration'),c.cfg.vote_hours*60);
  for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}
  if(m?.permissions.has(P.Administrator)||id===c.g.ownerId)err('Discord administrators cannot be hidden from this ticket. Remove administrator access or the added guest before starting a confidential poll.');}
- const r=(await one<Round>("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold,question,options) VALUES($1,$2,now()+($3::int * interval '1 hour'),$4,$5,$6,$7) RETURNING *",[t.id,c.member.id,c.cfg.vote_hours,c.cfg.quorum,c.cfg.threshold,form.question,form.options]))!;
+ const r=(await one<Round>("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold,question,options) VALUES($1,$2,now()+($3::int * interval '1 minute'),$4,$5,$6,$7) RETURNING *",[t.id,c.member.id,minutes,c.cfg.quorum,c.cfg.threshold,form.question,form.options]))!;
  const hidden={...t,voting:true};await patch<Ticket>('tickets','id',t.id,{voting:true});
  try{await sync(c,hidden,p);const ch=await getChannel(c.g,hidden,true);for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}if(m&&ch.permissionsFor(m)?.has(P.ViewChannel))err('Cannot hide this channel from a participant. Poll was not published.');}const msg=await ch.send({...await pollPayload(t,r),flags:v2} as any);r.message_id=msg.id;await query('UPDATE rounds SET message_id=$2 WHERE id=$1',[r.id,msg.id]);}
  catch(e){await stopPoll(c,hidden,p,r).catch(()=>console.warn('Poll rollback needs retry',r.id));throw e;}
- await audit(t.id,c.member.id,'Started voting','Vote #'+r.id);
- return reply(i,'Vote #'+r.id,'Poll posted. The appellant and added participants cannot view this channel until voting stops.');
+ await audit(t.id,c.member.id,'Started voting','Vote #'+r.id+' · '+minutes+' minutes');
+ return reply(i,'Vote #'+r.id,'Poll posted. Ends <t:'+Math.floor(r.deadline.getTime()/1000)+':R>. The appellant and added participants cannot view this channel until voting stops.');
 }
 async function manageTicket(i:any,c:Ctx,t:Ticket,p:Panel){
  reviewerOnly(c,t,p);
@@ -323,7 +323,7 @@ async function manageTicket(i:any,c:Ctx,t:Ticket,p:Panel){
 async function ticketButton(i:any,c:Ctx,action:string,id:string){
  const {t,p}=await resolveTicket(i,c,id);reviewerOnly(c,t,p);
  if(action==='manage')return manageTicket(i,c,t,p);
- if(action==='vote-start'){const prev=await currentRound(t);return modal(i,'pollform:start:'+id,'Start vote',[{id:'question',label:'Poll question',value:prev?.question||'Should this appeal be accepted?',max:200},{id:'accept',label:'Option 1 (accept/unban)',value:prev?.options?.accept||'Unban',max:60},{id:'deny',label:'Option 2 (deny/keep ban)',value:prev?.options?.deny||'Keep ban',max:60},{id:'reduce',label:'Option 3 (optional)',value:prev?.options?.reduce||'',optional:true,max:60}]);}
+ if(action==='vote-start'){const prev=await currentRound(t);return modal(i,'pollform:start:'+id,'Start vote',[{id:'question',label:'Poll question',value:prev?.question||'Should this appeal be accepted?',max:200},{id:'accept',label:'Option 1 (accept/unban)',value:prev?.options?.accept||'Unban',max:60},{id:'deny',label:'Option 2 (deny/keep ban)',value:prev?.options?.deny||'Keep ban',max:60},{id:'reduce',label:'Option 3 (optional)',value:prev?.options?.reduce||'',optional:true,max:60},{id:'duration',label:'Duration (e.g. 30m, 2h, 1d)',value:c.cfg.vote_hours+'h',max:60}]);}
  if(['add','remove','respond','rename','close','force-close','delete'].includes(action)){
  if(action==='delete'||action==='force-close')managerOnly(c);
  const f=action==='close'||action==='force-close'?{id:'value',label:'Closing reason',long:true,max:1000}:action==='delete'?{id:'value',label:'Type DELETE to confirm',max:6}:action==='respond'?{id:'value',label:'Response',long:true,max:3500}:action==='rename'?{id:'value',label:'New name',max:65}:{id:'value',label:'Discord user ID',max:25};
@@ -417,6 +417,15 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  await query('INSERT INTO votes(round_id,actor,choice,reason) VALUES($1,$2,$3,$4) ON CONFLICT(round_id,actor) DO UPDATE SET choice=EXCLUDED.choice,reason=EXCLUDED.reason,at=now()',[r!.id,c.member.id,choice,reason]);
  await audit(t.id,c.member.id,old?'Vote changed':'Vote cast',JSON.stringify({round:r!.id,previous:old??null,choice,reason}));
  await refreshPoll(c,t,r!);return reply(i,'Vote recorded','You voted for '+escapeText(pollLabel(r!,choice))+'.');}
+ case 'vote-time':{
+ const r=await currentRound(t);if(!r||r.status!=='open'||r.deadline.getTime()<=Date.now())err('Voting is not open.');
+ if(!c.manager&&r!.started_by!==c.member.id)err('Only management or the person who started the vote can change its time.');
+ const expected=s(i,'round_id');if(expected&&expected!==r!.id)err('This poll changed. Open the current poll and try again.');
+ const minutes=pollMinutes(s(i,'duration'));
+ const updated=await one<Round>("UPDATE rounds SET deadline=now()+($2::int * interval '1 minute') WHERE id=$1 AND status='open' AND deadline>now() RETURNING *",[r!.id,minutes]);if(!updated)err('Voting has ended.');
+ await audit(t.id,c.member.id,'Changed vote duration',JSON.stringify({round:r!.id,previous:r!.deadline,new:updated!.deadline}));
+ const synced=await refreshPoll(c,t,updated!);return reply(i,'Vote time updated','Vote #'+r!.id+' now ends <t:'+Math.floor(updated!.deadline.getTime()/1000)+':R>.'+(synced?'':' The new deadline is saved, but the poll message could not be refreshed.'));
+ }
  case 'vote-end':{
  const r=await currentRound(t);if(!r||(r.status!=='open'&&!t.voting))err('No open vote.');
  if(!c.manager&&r!.started_by!==c.member.id)err('Only management or the person who started the vote can stop it.');
@@ -468,6 +477,7 @@ client.on('interactionCreate',async(i:any)=>{
   const c=await context(i);
   if(i.isButton()||i.isStringSelectMenu()){
    const [ns,action,id]=i.customId.split(':');
+   if(ns==='poll'&&action==='time'){const {t,p}=await resolveTicket(i,c,id);reviewerOnly(c,t,p);const r=await currentRound(t);if(!r||r.id!==i.customId.split(':')[3]||r.message_id!==i.message.id||t.channel_id!==i.channelId||r.status!=='open'||r.deadline.getTime()<=Date.now())err('This poll is no longer active.');if(!c.manager&&r!.started_by!==c.member.id)err('Only management or the person who started the vote can change its time.');return modal(i,'polltime:edit:'+id+':'+r!.id,'Edit remaining time',[{id:'duration',label:'New time from now (e.g. 30m, 2h)',value:Math.max(1,Math.ceil((r!.deadline.getTime()-Date.now())/60000))+'m',max:60}]);}
    if(ns==='poll'){await defer(i);return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i),{t,p}=await resolveTicket(i,fresh,id),r=await currentRound(t);if(!r||r.id!==i.customId.split(':')[3]||r.message_id!==i.message.id||t.channel_id!==i.channelId)err('This poll is no longer active.');return ticketCommand({deferred:i.deferred,replied:i.replied,editReply:(v:any)=>i.editReply(v),reply:(v:any)=>i.reply(v),options:{getString:(k:string)=>k==='choice'?action:null}},fresh,t,p,action==='stop'?'vote-end':'vote');}));}
    if(ns==='manager')return await managerAction(i,c,action);
    if(ns==='panel')return await panelAction(i,c,action,id);
@@ -476,6 +486,7 @@ client.on('interactionCreate',async(i:any)=>{
   }
   if(i.isModalSubmit()){
    const [ns,action,id,routeId,version]=i.customId.split(':');
+   if(ns==='polltime')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i),{t,p}=await resolveTicket(i,fresh,id);return ticketCommand({deferred:i.deferred,replied:i.replied,editReply:(v:any)=>i.editReply(v),reply:(v:any)=>i.reply(v),options:{getString:(k:string)=>k==='round_id'?routeId:val(i,'duration')}},fresh,t,p,'vote-time');}));
    if(ns==='pollform')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i),{t,p}=await resolveTicket(i,fresh,id);return ticketCommand({deferred:i.deferred,replied:i.replied,editReply:(v:any)=>i.editReply(v),reply:(v:any)=>i.reply(v),options:{getString:(k:string)=>val(i,k)}},fresh,t,p,'vote-start');}));
    if(ns==='form')return await serial('config:'+c.g.id,async()=>forms(i,await context(i),action,id,routeId,version));
    if(ns==='ticketform')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i);const {t,p}=await resolveTicket(i,fresh,id);return ticketCommand(i,fresh,t,p,action,val(i,'value'));}));
@@ -553,8 +564,12 @@ async function sweepVotes(){if(sweepingVotes)return;sweepingVotes=true;try{
  const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN LATERAL (SELECT status,deadline,message_id,question FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.status='open' AND (r.status='open' AND (r.deadline<=now() OR (r.question IS NOT NULL AND r.message_id IS NULL)) OR (t.voting AND r.status<>'open')) LIMIT 100")).rows;
  for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);}));}catch(e){console.warn('Vote recovery failed',x.id);}
  }finally{sweepingVotes=false;}}
+async function refreshActivePolls(){
+ const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN rounds r ON r.ticket_id=t.id WHERE t.status='open' AND t.voting AND r.status='open' AND r.deadline>now() AND r.message_id IS NOT NULL")).rows;
+ for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open'||!t.voting)return;const r=await currentRound(t);if(!r||r.status!=='open'||r.deadline.getTime()<=Date.now())return;const c:Ctx={g,member:await g.members.fetchMe(),cfg:await config(g.id),manager:true,tier:'owner'};await refreshPoll(c,t,r);}));}catch{console.warn('Active poll refresh failed',x.id);}
+}
 client.once('clientReady',async()=>{
- try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void sweepVotes().catch(console.warn);setInterval(()=>void sweepVotes().catch(console.warn),30000).unref();}
+ try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void refreshActivePolls().catch(console.warn);void sweepVotes().catch(console.warn);setInterval(()=>void sweepVotes().catch(console.warn),5000).unref();}
  catch(e){console.error('Command registration failed',e);process.exit(1);}
 });
 client.on('error',e=>console.error('Discord client error',e.name));
@@ -658,7 +673,7 @@ const webHandlers:DashboardContext<Ctx>={
   });
  },
  async act(c,id,action,body){
-  const supported=['claim','unclaim','transfer','add','remove','close','reopen','lock','unlock','delete','rename','priority','note','escalate','move','respond','opinion','vote-start','vote','vote-end','recuse','verdict','force-close'];
+  const supported=['claim','unclaim','transfer','add','remove','close','reopen','lock','unlock','delete','rename','priority','note','escalate','move','respond','opinion','vote-start','vote','vote-time','vote-end','recuse','verdict','force-close'];
   if(!supported.includes(action))err('Unsupported ticket action.');
   const required=(key:string,max:number)=>{const v=body[key];if(typeof v!=='string'||!v.trim()||v.length>max)err('Enter a valid '+key+'.');return v.trim();};
   if(['add','remove','transfer'].includes(action))required('member',25);
@@ -668,7 +683,8 @@ const webHandlers:DashboardContext<Ctx>={
   if(action==='rename')required('name',65);
   if(action==='priority'&&!['Low','Normal','High','Urgent'].includes(body.level))err('Invalid priority.');
   if(action==='vote'&&body.reason!==undefined&&(typeof body.reason!=='string'||body.reason.length>2000))err('Invalid reason.');
-  if(action==='vote-start')pollOptions(body);
+  if(action==='vote-start'){pollOptions(body);pollMinutes(body.duration,c.cfg.vote_hours*60);}
+  if(action==='vote-time'){pollMinutes(body.duration);if(typeof body.round_id!=='string'||!/^\d+$/.test(body.round_id))err('Invalid vote ID.');}
   if(action==='vote'&&!choices.includes(body.choice))err('Invalid vote.');
   if(action==='verdict'&&!['accept','reduce','deny'].includes(body.choice))err('Invalid verdict.');
   if(action==='delete'&&body.confirm!=='DELETE')err('Type DELETE to confirm.');

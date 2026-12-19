@@ -35,3 +35,23 @@ export function pollOptions(input:{question?:unknown;accept?:unknown;deny?:unkno
  return {question,options};
 }
 export function displayedPollOptions(options:PollOptions|null|undefined):PollOptions{return options??Object.fromEntries(choices.map(k=>[k,label(k)]));}
+
+// A simple human-readable duration, always bounded to the existing seven-day limit.
+export function pollMinutes(value:unknown,fallback?:number):number {
+ if(value===undefined||value===null||value===''){
+  if(fallback!==undefined&&Number.isInteger(fallback)&&fallback>=1&&fallback<=10080)return fallback;
+  throw Error('Enter a duration (e.g. 30m, 2h, 1d).');
+ }
+ if(typeof value!=='string'||value.length>60)throw Error('Enter a duration (e.g. 30m, 2h, 1d).');
+ const raw=value.trim().toLowerCase();
+ let minutes=0;
+ if(/^\d+$/.test(raw))minutes=Number(raw);
+ else {
+  const tokens=raw.match(/\d+\s*[dhm]/g)||[];
+  if(!tokens.length||tokens.join('').replace(/\s/g,'')!==raw.replace(/\s/g,''))throw Error('Use minutes, hours or days (e.g. 1h 30m).');
+  const units=new Set<string>();
+  for(const token of tokens){const unit=token.slice(-1);if(units.has(unit))throw Error('Each duration unit may only be used once.');units.add(unit);minutes+=Number(token.slice(0,-1).trim())*({d:1440,h:60,m:1}[unit]||0);}
+ }
+ if(!Number.isSafeInteger(minutes)||minutes<1||minutes>10080)throw Error('Poll duration must be between 1 minute and 7 days.');
+ return minutes;
+}

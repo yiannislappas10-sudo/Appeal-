@@ -71,3 +71,17 @@ test('simple poll options have distinct labels, optional third choice and stable
  assert.equal(Object.keys(displayedPollOptions(null)).length,4);
  assert.equal(commandAction('vote','stop'),'vote-end');
 });
+test('poll duration accepts minutes, hours, and days and rejects invalid or unbounded values',async()=>{
+ const {pollMinutes}=await import('../src/core.js');
+ assert.equal(pollMinutes('30m'),30);
+ assert.equal(pollMinutes('2h'),120);
+ assert.equal(pollMinutes('1h 30m'),90);
+ assert.equal(pollMinutes('1d'),1440);
+ assert.equal(pollMinutes('7d'),10080);
+ assert.equal(pollMinutes('15'),15);
+ assert.equal(pollMinutes(null,1440),1440);
+ for(const v of ['0m','-1h','8d','1.5h','1h 2h','abc','Infinity','',0,{},'9999999999999999999999m'])assert.throws(()=>pollMinutes(v));
+ assert.equal(commandAction('vote','time'),'vote-time');
+ const vote:any=commands.find(c=>c.name==='vote');assert.ok(vote.options.find((x:any)=>x.name==='start').options.some((x:any)=>x.name==='duration'));
+ assert.ok(vote.options.find((x:any)=>x.name==='time').options[0].required);
+});
