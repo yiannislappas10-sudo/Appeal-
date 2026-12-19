@@ -24,7 +24,7 @@ export const opener=(p:Panel)=>{
 };
 export const header=(t:Ticket,p:Panel)=>{
  const closed=t.status!=='open';
- const body=[p.welcome,'','**Opened by:** <@'+t.owner_id+'>','**Assigned reviewer:** '+(t.claimed_by?'<@'+t.claimed_by+'>':'Unclaimed'),'**Status:** '+(closed?t.status:(t.locked?'Locked':t.waiting?'Awaiting response':'Open')),'**Priority:** '+t.priority,(t.escalated?'**Escalated to management**':''),'',...(t.route_label?['**Ticket type:** '+escapeText(t.route_label),'**Responses:** '+escapeText(t.answer)]:['**Question:** '+escapeText(p.question),'**Appeal:** '+escapeText(t.answer)])].filter(Boolean).join('\n');
+ const body=[p.welcome,'','**Opened by:** <@'+t.owner_id+'>','**Assigned reviewer:** '+(t.claimed_by?'<@'+t.claimed_by+'>':'Unclaimed'),'**Status:** '+(closed?t.status:(t.voting?'Staff voting':t.locked?'Locked':t.waiting?'Awaiting response':'Open')),'**Priority:** '+t.priority,(t.escalated?'**Escalated to management**':''),'',...(t.route_label?['**Ticket type:** '+escapeText(t.route_label),'**Responses:** '+escapeText(t.answer)]:['**Question:** '+escapeText(p.question),'**Appeal:** '+escapeText(t.answer)])].filter(Boolean).join('\n');
  return card('Appeal #'+ticketNumber(t.id),body,[row(button('ticket:claim:'+t.id,t.claimed_by?'Unclaim':'Claim'),button('ticket:manage:'+t.id,'Manage'),button('ticket:close:'+t.id,'Close',ButtonStyle.Danger,closed))],closed?0xb34444:p.color);
 };
 export const basicView=[P.ViewChannel,P.ReadMessageHistory];
@@ -42,6 +42,7 @@ export function overwrites(guildId:string,botId:string,t:Ticket,p:Panel,managerR
  if(t.status==='closed'||t.status==='deleted'||t.status==='closing')for(const id of [t.owner_id,...t.participants])map.set(id,{id,type:1,deny:[P.ViewChannel]});
  for(const id of Array.isArray(coOwnerId)?coOwnerId:coOwnerId?[coOwnerId]:[])if(id!==t.owner_id&&id!==botId)map.set(id,{id,type:1,allow:canTalk,deny:[P.CreatePublicThreads,P.CreatePrivateThreads]});
  if(primaryOwnerId&&primaryOwnerId!==botId)map.set(primaryOwnerId,{id:primaryOwnerId,type:1,allow:canTalk,deny:[P.CreatePublicThreads,P.CreatePrivateThreads]});
+ if(t.voting)for(const id of [t.owner_id,...t.participants])if(id!==botId)map.set(id,{id,type:1,deny:[P.ViewChannel,...denyTalk]});
  map.set(botId,{id:botId,type:1,allow:[...canTalk,P.ManageChannels,P.ManageMessages,P.ManageRoles]});
  return [...map.values()];
 }

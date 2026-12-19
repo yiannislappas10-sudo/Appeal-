@@ -25,3 +25,13 @@ export const canReview = (isManager:boolean, roles:string[], staffRoles:string[]
   actor!==appellant && (isManager || staffRoles.some(r=>roles.includes(r)));
 export const isMemberAllowed = (ticket:{status:string; owner_id:string; participants:string[]},id:string) => ticket.status==='open' && (ticket.owner_id===id || ticket.participants.includes(id));
 export const cleanName=(s:string)=>s.replace(/[^\w.-]/g,'_').replace(/^\.+/,'').slice(0,100)||'attachment';
+
+export type PollOptions=Partial<Record<Choice,string>>;
+export function pollOptions(input:{question?:unknown;accept?:unknown;deny?:unknown;reduce?:unknown}){
+ const field=(v:unknown,fallback:string,max:number)=>{if(v===undefined||v===null||v==='')return fallback;if(typeof v!=='string'||!v.trim()||v.trim().length>max)throw Error('Invalid poll question or option.');return v.trim();};
+ const question=field(input.question,'Should this appeal be accepted?',200),options:PollOptions={accept:field(input.accept,'Accept appeal',60),deny:field(input.deny,'Deny appeal',60)};
+ const third=field(input.reduce,'',60);if(third)options.reduce=third;
+ if(new Set(Object.values(options).map(v=>v.toLowerCase())).size!==Object.keys(options).length)throw Error('Poll options must be different.');
+ return {question,options};
+}
+export function displayedPollOptions(options:PollOptions|null|undefined):PollOptions{return options??Object.fromEntries(choices.map(k=>[k,label(k)]));}

@@ -57,3 +57,17 @@ test('multiple co-owners retain independent channel access',()=>{
  const ids=['a','b'];for(const status of ['open','closed']){const permissions=overwrites('guild','bot',{...t,status},p,['manager'],ids,'primary');for(const id of ids)assert.ok(permissions.find(x=>x.id===id).allow.includes(P.ViewChannel));}
  const revoked=overwrites('guild','bot',t,p,['manager'],['b'],'primary');assert.equal(revoked.find(x=>x.id==='a'),undefined);
 });
+test('voting hides opener and guests even if they have explicit management grants, and restores normal access',()=>{
+ const hidden={...t,voting:true};const o=overwrites('guild','bot',hidden,p,['manager'],['guest'],'appellant');
+ for(const id of ['appellant','guest']){const entry=o.find(x=>x.id===id);assert.ok(entry.deny.includes(P.ViewChannel));assert.equal(entry.allow,undefined);}
+ for(const id of ['staff','manager','bot'])assert.ok(o.find(x=>x.id===id).allow.includes(P.ViewChannel));
+ const restored={...hidden,voting:false};assert.ok(get(restored,'appellant').allow.includes(P.ViewChannel));assert.ok(get(restored,'guest').allow.includes(P.ViewChannel));
+});
+test('simple poll options have distinct labels, optional third choice and stable stop command',async()=>{
+ const {pollOptions,displayedPollOptions}=await import('../src/core.js');
+ assert.deepEqual(pollOptions({question:'Unban?',accept:'Unban',deny:'Keep banned'}),{question:'Unban?',options:{accept:'Unban',deny:'Keep banned'}});
+ assert.throws(()=>pollOptions({accept:'Yes',deny:'yes'}),/different/);
+ assert.equal(pollOptions({reduce:'Reduce'}).options.reduce,'Reduce');
+ assert.equal(Object.keys(displayedPollOptions(null)).length,4);
+ assert.equal(commandAction('vote','stop'),'vote-end');
+});

@@ -4,7 +4,7 @@ import {getBuilder} from './panel-builder.js';
 import {Client,GatewayIntentBits,PermissionFlagsBits as P,ChannelType,MessageFlags,ButtonStyle,ModalBuilder,TextInputBuilder,TextInputStyle,ActionRowBuilder, type GuildMember,type Guild,type TextChannel} from 'discord.js';
 import {init,pool,config,panelById,ticketById,query,one,audit,patch,serial,type Panel,type Ticket,type Config} from './db.js';
 import {card,row,button,select,header,opener,overwrites,v2,privateV2} from './ui.js';
-import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices} from './core.js';
+import {channelName,escapeText,parseIds,canReview,ticketNumber,tally,label,choices,pollOptions,displayedPollOptions,type PollOptions,type Choice} from './core.js';
 import {commands,commandAction} from './commands.js';
 import {startDashboard,type DashboardContext} from './dashboard.js';
 import {messageTemplate,validatePanel,validateSettings,checkCommandRole,managementTier,canOverrideVerdict,snowflake,ownerGuild,canManageCase,coOwnerIds} from './dashboard-rules.js';
@@ -50,7 +50,7 @@ async function context(i:any){
 }
 type Ctx=Awaited<ReturnType<typeof context>>;
 const managerOnly=(c:Ctx)=>{if(!c.manager)err('Management permission is required.');};
-const reviewer=(c:Ctx,t:Ticket,p:Panel)=>canManageCase(c.tier,canReview(c.manager,[...c.member.roles.cache.keys()],p.staff_roles,c.member.id,t.owner_id),c.member.id,t.owner_id);
+const reviewer=(c:Ctx,t:Ticket,p:Panel)=>!(t.voting&&(t.owner_id===c.member.id||t.participants.includes(c.member.id)))&&canManageCase(c.tier,canReview(c.manager,[...c.member.roles.cache.keys()],p.staff_roles,c.member.id,t.owner_id),c.member.id,t.owner_id);
 const reviewerOnly=(c:Ctx,t:Ticket,p:Panel)=>{if(!reviewer(c,t,p)||(!c.manager&&t.status!=='open'))err('You are not an authorized reviewer for this case.');};
 const openOnly=(t:Ticket)=>{if(t.status!=='open')err('This ticket is not open.');};
 async function getPanel(guild:string,id:string){return await panelById(guild,idOnly(id))??err('Panel not found.');}
@@ -218,7 +218,8 @@ async function openTicket(i:any,c:Ctx,id:string,routeId?:string,version?:string)
 async function closeCase(i:any,c:Ctx,t:Ticket,p:Panel,reason:string,force=false){
  openOnly(t);reviewerOnly(c,t,p);if(force)managerOnly(c);
  const active=await one('SELECT 1 FROM rounds WHERE ticket_id=$1 AND status=\'open\' AND deadline>now()',[t.id]);
- if(active&&!force)err('End the active voting round before closing, or use Force Close.');
+ if(active&&!force)err('Stop the active vote before closing, or use Force Close.');
+ const poll=await currentRound(t);if(poll&&(poll.status==='open'||t.voting)){await stopPoll(c,t,p,poll,false);t={...t,voting:false};}
  // Only treat a genuinely deleted channel as missing; permission errors must not leave a live channel exposed.
  let ch:TextChannel|null=null;
  if(t.channel_id){try{ch=await getChannel(c.g,t,force);}catch(e){if(!force||Number((e as any)?.code)!==10003)throw e;}}
@@ -252,42 +253,77 @@ async function reopenCase(i:any,c:Ctx,t:Ticket,p:Panel){
  managerOnly(c);if(!['closed','deleted'].includes(t.status))err('Only closed or deleted tickets can be reopened.');
  const previousActor=t.verdict_by||(t.verdict?(await one<{actor:string}>("SELECT actor FROM audit WHERE ticket_id=$1 AND action='Verdict' ORDER BY id DESC LIMIT 1",[t.id]))?.actor:null);
  if(!canOverrideVerdict(c.member.id,c.g.ownerId,previousActor,c.cfg.primary_owner_id))err('Only the owner can reopen a ticket with an owner verdict.');
- const next={...t,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null};
+ const previousRound=await currentRound(t);if(previousRound&&(previousRound.message_id||t.voting))await stopPoll(c,t,p,previousRound,false);
+ const next={...t,status:'open',locked:false,waiting:false,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null};
  let ch=t.channel_id?await c.g.channels.fetch(t.channel_id).catch(()=>null):null;
  if(ch?.type!==ChannelType.GuildText){
   const created=await c.g.channels.create({name:channelName(next),type:ChannelType.GuildText,parent:p.category_id,permissionOverwrites:overwrites(c.g.id,botId(),next,p,c.cfg.manager_roles,coOwnerIds(c.cfg),c.cfg.primary_owner_id),topic:'Reopened appeal #'+ticketNumber(t.id)});
-  try{const msg=await created.send({...header(next,p),flags:v2} as any);await patch<Ticket>('tickets','id',t.id,{channel_id:created.id,header_id:msg.id,status:'open',locked:false,waiting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});ch=created;}catch(e){await created.delete().catch(()=>{});throw e;}
+  try{const msg=await created.send({...header(next,p),flags:v2} as any);await patch<Ticket>('tickets','id',t.id,{channel_id:created.id,header_id:msg.id,status:'open',locked:false,waiting:false,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});ch=created;}catch(e){await created.delete().catch(()=>{});throw e;}
  }else{
  await ch.setParent(p.category_id,{lockPermissions:false});await sync(c,next,p);
- try{await patch<Ticket>('tickets','id',t.id,{status:'open',locked:false,waiting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});}catch(e){await sync(c,t,p).catch(()=>{});throw e;}
+ try{await patch<Ticket>('tickets','id',t.id,{status:'open',locked:false,waiting:false,voting:false,closed_at:null,close_reason:null,verdict:null,verdict_reason:null,verdict_by:null});}catch(e){await sync(c,t,p).catch(()=>{});throw e;}
  }
  await audit(t.id,c.member.id,'Reopened',t.verdict?'Previous verdict: '+t.verdict+'; reason: '+(t.verdict_reason||'None'):'No previous verdict');
  await client.users.send(t.owner_id,{...card('Appeal reopened','Your appeal #'+ticketNumber(t.id)+' is open again in <#'+ch.id+'>.'),flags:v2} as any).catch(()=>{});
  return reply(i,'Ticket reopened','Case #'+ticketNumber(t.id)+' is open in <#'+ch.id+'>. Earlier archives remain saved.');
 }
-async function currentRound(t:Ticket){
- return one<{id:string;status:string;deadline:Date;quorum:number;threshold:number}>('SELECT * FROM rounds WHERE ticket_id=$1 ORDER BY id DESC LIMIT 1',[t.id]);
+type Round={id:string;status:string;deadline:Date;quorum:number;threshold:number;started_by:string;question:string|null;options:PollOptions|null;message_id:string|null;started_at:Date};
+async function currentRound(t:Ticket){return one<Round>('SELECT * FROM rounds WHERE ticket_id=$1 ORDER BY id DESC LIMIT 1',[t.id]);}
+const pollLabel=(r:Round,k:string)=>displayedPollOptions(r.options)[k as Choice]||label(k);
+async function pollPayload(t:Ticket,r:Round){
+ const votes=(await query('SELECT choice FROM votes WHERE round_id=$1',[r.id])).rows as {choice:string}[],result=tally(votes,r.quorum,r.threshold),options=Object.entries(displayedPollOptions(r.options));
+ return card('Vote #'+r.id,escapeText(r.question||'Should this appeal be accepted?')+'\n\n'+options.map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice]).join('\n')+'\n\n'+result.total+' vote'+(result.total===1?'':'s'),[row(...options.map(([k,v])=>button('poll:'+k+':'+t.id+':'+r.id,v,k==='accept'?ButtonStyle.Success:k==='deny'?ButtonStyle.Danger:ButtonStyle.Secondary))),row(button('poll:stop:'+t.id+':'+r.id,'Stop vote'))]);
+}
+async function refreshPoll(c:Ctx,t:Ticket,r:Round){if(!r.message_id)return;try{const ch=await getChannel(c.g,t);await ch.messages.edit(r.message_id,{...await pollPayload(t,r),flags:v2} as any);}catch{console.warn('Poll refresh failed',r.id);}}
+async function removePoll(c:Ctx,t:Ticket,r:Round){
+ if(!r.question&&!r.message_id)return;
+ let ch:TextChannel;try{ch=await getChannel(c.g,t,true);}catch(e){if(Number((e as any)?.code)===10003||!t.channel_id)return;throw e;}
+ if(r.message_id){try{await ch.messages.delete(r.message_id);}catch(e){if(Number((e as any)?.code)!==10008)throw e;}return;}
+ // Recover a poll sent before a crash prevented saving its message ID.
+ let before:string|undefined;for(let page=0;page<20;page++){const batch=await ch.messages.fetch({limit:100,before});if(!batch.size)return;for(const m of batch.values()){if(m.author.id===botId()&&JSON.stringify(m.components).includes('poll:stop:'+t.id+':'+r.id))await m.delete();}if(batch.size<100||batch.last()!.createdTimestamp<r.started_at.getTime()-5000)return;before=batch.last()!.id;}
+ err('Could not confirm removal of the old poll. Ticket access remains restricted.');
+}
+async function stopPoll(c:Ctx,t:Ticket,p:Panel,r:Round,restore=true){
+ await removePoll(c,t,r);
+ await query("UPDATE rounds SET status='ended',ended_at=COALESCE(ended_at,now()) WHERE id=$1",[r.id]);
+ if(t.voting&&restore&&t.status==='open'){await sync(c,{...t,voting:false},p);await patch<Ticket>('tickets','id',t.id,{voting:false});}
+ else if(t.voting&&!restore){await patch<Ticket>('tickets','id',t.id,{voting:false});}
+ await query('UPDATE rounds SET message_id=NULL WHERE id=$1',[r.id]);
 }
 async function voteResults(i:any,c:Ctx,t:Ticket){
  const r=await currentRound(t);if(!r)err('No vote has been started.');
  const votes=(await query('SELECT actor,choice,reason,at FROM votes WHERE round_id=$1 ORDER BY at',[r!.id])).rows as {actor:string;choice:string;reason:string;at:Date}[];
- const result=tally(votes,r!.quorum,r!.threshold);
- const status=r!.status==='open'&&r!.deadline.getTime()>Date.now()?'Open':'Ended';
- const body=['**Status:** '+status,'**Deadline:** <t:'+Math.floor(r!.deadline.getTime()/1000)+':R>','**Participation:** '+result.total+' / '+r!.quorum+' minimum','**Required decisive majority:** '+r!.threshold+'%',...choices.map(k=>'**'+label(k)+':** '+result.counts[k]),'**Recommendation:** '+(status==='Open'?'Pending voting deadline':result.recommendation?label(result.recommendation):'No qualifying majority')].join('\n');
- const files=c.manager?[{attachment:Buffer.from(votes.map(v=>v.actor+' | '+label(v.choice)+' | '+v.at.toISOString()+'\n'+v.reason).join('\n\n')||'No votes'),name:'appeal-'+ticketNumber(t.id)+'-voters.txt'}]:[];
- return reply(i,'Official vote #'+ticketNumber(t.id),body+(c.manager?'\n**Voters:** '+(votes.slice(0,35).map(v=>'<@'+v.actor+'> — '+label(v.choice)).join(', ')||'None')+'\nFull identities and reasons are attached privately.':'\nIndividual identities are restricted to management.'),[],files);
+ const result=tally(votes,r!.quorum,r!.threshold),status=r!.status==='open'&&r!.deadline.getTime()>Date.now()?'Open':'Stopped';
+ const body=[escapeText(r!.question||'Appeal vote'),status,...Object.entries(displayedPollOptions(r!.options)).map(([k,v])=>'**'+escapeText(v)+'** — '+result.counts[k as Choice])].join('\n');
+ const files=c.manager?[{attachment:Buffer.from(votes.map(v=>v.actor+' | '+pollLabel(r!,v.choice)+' | '+v.at.toISOString()+'\n'+v.reason).join('\n\n')||'No votes'),name:'vote-'+r!.id+'-voters.txt'}]:[];
+ return reply(i,'Vote #'+r!.id,body+(c.manager?'\n**Voters:** '+(votes.slice(0,35).map(v=>'<@'+v.actor+'> — '+escapeText(pollLabel(r!,v.choice))).join(', ')||'None'):''),[],files);
+}
+async function startPoll(i:any,c:Ctx,t:Ticket,p:Panel){
+ if(t.owner_id===c.member.id||t.participants.includes(c.member.id)||!c.manager&&t.claimed_by!==c.member.id)err('The assigned reviewer or management must start the vote.');
+ const prev=await currentRound(t);if(prev?.status==='open'&&prev.deadline.getTime()>Date.now())err('A vote is already open.');
+ if(prev&&(prev.status==='open'||t.voting)){await stopPoll(c,t,p,prev);t=(await ticketById(c.g.id,t.id))!;}
+ const form=pollOptions({question:s(i,'question'),accept:s(i,'accept'),deny:s(i,'deny'),reduce:s(i,'reduce')});
+ for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}
+ if(m?.permissions.has(P.Administrator)||id===c.g.ownerId)err('Discord administrators cannot be hidden from this ticket. Remove administrator access or the added guest before starting a confidential poll.');}
+ const r=(await one<Round>("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold,question,options) VALUES($1,$2,now()+($3::int * interval '1 hour'),$4,$5,$6,$7) RETURNING *",[t.id,c.member.id,c.cfg.vote_hours,c.cfg.quorum,c.cfg.threshold,form.question,form.options]))!;
+ const hidden={...t,voting:true};await patch<Ticket>('tickets','id',t.id,{voting:true});
+ try{await sync(c,hidden,p);const ch=await getChannel(c.g,hidden,true);for(const id of [t.owner_id,...t.participants]){let m:GuildMember|null=null;try{m=await c.g.members.fetch({user:id,force:true});}catch(e){if(Number((e as any)?.code)!==10007)throw e;}if(m&&ch.permissionsFor(m)?.has(P.ViewChannel))err('Cannot hide this channel from a participant. Poll was not published.');}const msg=await ch.send({...await pollPayload(t,r),flags:v2} as any);r.message_id=msg.id;await query('UPDATE rounds SET message_id=$2 WHERE id=$1',[r.id,msg.id]);}
+ catch(e){await stopPoll(c,hidden,p,r).catch(()=>console.warn('Poll rollback needs retry',r.id));throw e;}
+ await audit(t.id,c.member.id,'Started voting','Vote #'+r.id);
+ return reply(i,'Vote #'+r.id,'Poll posted. The appellant and added participants cannot view this channel until voting stops.');
 }
 async function manageTicket(i:any,c:Ctx,t:Ticket,p:Panel){
  reviewerOnly(c,t,p);
  return reply(i,'Manage appeal #'+ticketNumber(t.id),'Ticket actions. Access-changing actions require management or an authorized reviewer.',[
  row(button('ticket:claim:'+t.id,t.claimed_by?'Unclaim':'Claim'),button('ticket:lock:'+t.id,t.locked?'Unlock':'Lock'),button('ticket:add:'+t.id,'Add Member'),button('ticket:remove:'+t.id,'Remove Member')),
  row(button('ticket:respond:'+t.id,'Respond'),button('ticket:rename:'+t.id,'Rename'),button('ticket:close:'+t.id,'Close',ButtonStyle.Danger),button('ticket:force-close:'+t.id,'Force Close',ButtonStyle.Danger,!c.manager)),
- row(button('ticket:vote-start:'+t.id,'Start Vote'),button('ticket:vote-results:'+t.id,'Vote Results'),button('ticket:export:'+t.id,'Export',ButtonStyle.Secondary,!c.manager)),
+ row(button('ticket:vote-start:'+t.id,'Start Vote'),button('ticket:vote-end:'+t.id,'Stop Vote'),button('ticket:vote-results:'+t.id,'Vote Results'),button('ticket:export:'+t.id,'Export',ButtonStyle.Secondary,!c.manager)),
  row(button('ticket:reopen:'+t.id,'Reopen',ButtonStyle.Secondary,!c.manager),button('ticket:delete:'+t.id,'Delete',ButtonStyle.Danger,!c.manager))]);
 }
 async function ticketButton(i:any,c:Ctx,action:string,id:string){
  const {t,p}=await resolveTicket(i,c,id);reviewerOnly(c,t,p);
  if(action==='manage')return manageTicket(i,c,t,p);
+ if(action==='vote-start'){const prev=await currentRound(t);return modal(i,'pollform:start:'+id,'Start vote',[{id:'question',label:'Poll question',value:prev?.question||'Should this appeal be accepted?',max:200},{id:'accept',label:'Option 1 (accept/unban)',value:prev?.options?.accept||'Unban',max:60},{id:'deny',label:'Option 2 (deny/keep ban)',value:prev?.options?.deny||'Keep ban',max:60},{id:'reduce',label:'Option 3 (optional)',value:prev?.options?.reduce||'',optional:true,max:60}]);}
  if(['add','remove','respond','rename','close','force-close','delete'].includes(action)){
  if(action==='delete'||action==='force-close')managerOnly(c);
  const f=action==='close'||action==='force-close'?{id:'value',label:'Closing reason',long:true,max:1000}:action==='delete'?{id:'value',label:'Type DELETE to confirm',max:6}:action==='respond'?{id:'value',label:'Response',long:true,max:3500}:action==='rename'?{id:'value',label:'New name',max:65}:{id:'value',label:'Discord user ID',max:25};
@@ -296,7 +332,7 @@ async function ticketButton(i:any,c:Ctx,action:string,id:string){
  await defer(i);return ticketCommand(i,c,t,p,action==='claim'&&t.claimed_by?'unclaim':action==='lock'&&t.locked?'unlock':action);
 }
 async function addRemove(c:Ctx,t:Ticket,p:Panel,id:string,add:boolean){
- openOnly(t);if(id===t.owner_id||id===botId())err('Cannot change access for the appellant or bot.');
+ openOnly(t);if(t.voting)err('Stop voting before changing participant access.');if(id===t.owner_id||id===botId())err('Cannot change access for the appellant or bot.');
  const m=await c.g.members.fetch(id).catch(()=>null);if(add&&!m)err('That user is not in this server.');
  if(!add&&m&&(managementTier(m.id,c.g.ownerId,m.permissions.has(P.Administrator),[...m.roles.cache.keys()],c.cfg)!=='reviewer'||p.staff_roles.some(r=>m.roles.cache.has(r))))err('This member has role-based access. Remove their staff/management role to revoke that access.');
  if(add&&t.participants.includes(id))err('Member already has access.');
@@ -325,7 +361,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  reviewerOnly(c,t,p);
  if(t.owner_id===c.member.id&&['vote','opinion','verdict'].includes(cmd))err('You cannot vote, submit a reviewer opinion or issue a verdict on your own appeal.');
  if(!checkCommandRole(c.cfg,cmd,[...c.member.roles.cache.keys()],c.manager))err('Your role is not allowed to use this action.');
- if(['reopen','export','delete','vote-end','verdict','force-close'].includes(cmd))managerOnly(c);
+ if(['reopen','export','delete','verdict','force-close'].includes(cmd))managerOnly(c);
  if(cmd==='manage')return manageTicket(i,c,t,p);
  if(cmd==='reopen')return reopenCase(i,c,t,p);
  if(cmd==='export')return exportCase(i,c,t);
@@ -357,6 +393,7 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  case 'lock':case 'unlock':
  await setTicket(c,t,p,{locked:cmd==='lock'},cmd==='lock'?'Locked':'Unlocked');break;
  case 'respond':{
+ if(t.voting)err('Stop voting before responding to the appellant.');
  if(p.require_claim&&t.claimed_by!==c.member.id&&!c.manager)err('Claim the ticket before responding.');
  const message=value??s(i,'message')!;
  await (await getChannel(c.g,t)).send({...card(messageTemplate(c.cfg,'response_title',{reviewer:escapeText(c.member.displayName),case:ticketNumber(t.id)}),escapeText(message)),flags:v2} as any);
@@ -371,28 +408,25 @@ async function ticketCommand(i:any,c:Ctx,t:Ticket,p:Panel,cmd:string,value?:stri
  case 'opinion':
  if(await one('SELECT 1 FROM recusals WHERE ticket_id=$1 AND actor=$2',[t.id,c.member.id]))err('You recused yourself from this case.');
  await query('INSERT INTO opinions(ticket_id,actor,body) VALUES($1,$2,$3) ON CONFLICT(ticket_id,actor) DO UPDATE SET body=EXCLUDED.body,at=now()',[t.id,c.member.id,s(i,'message')]);await audit(t.id,c.member.id,'Submitted opinion',s(i,'message')!);break;
- case 'vote-start':{
- if(!c.manager&&t.claimed_by!==c.member.id)err('The assigned reviewer or management must start the vote.');
- const prev=await currentRound(t);if(prev?.status==='open'&&prev.deadline.getTime()>Date.now())err('A vote is already open.');
- await query("UPDATE rounds SET status='ended',ended_at=now() WHERE ticket_id=$1 AND status='open'",[t.id]);
- await query("INSERT INTO rounds(ticket_id,started_by,deadline,quorum,threshold) VALUES($1,$2,now()+($3::int * interval '1 hour'),$4,$5)",[t.id,c.member.id,c.cfg.vote_hours,c.cfg.quorum,c.cfg.threshold]);await audit(t.id,c.member.id,'Started voting');
- return voteResults(i,c,t);}
+ case 'vote-start':return startPoll(i,c,t,p);
  case 'vote':{
  const r=await currentRound(t);if(!r||r.status!=='open'||r.deadline.getTime()<=Date.now())err('Voting is not open.');
  if(await one('SELECT 1 FROM recusals WHERE ticket_id=$1 AND actor=$2',[t.id,c.member.id]))err('You recused yourself from this case.');
- const choice=s(i,'choice')!,reason=s(i,'reason')!;
+ const choice=s(i,'choice')!,reason=s(i,'reason')||'';if(!Object.hasOwn(displayedPollOptions(r!.options),choice)||reason.length>2000)err('Choose one of the current poll options.');
  const old=await one<{choice:string;reason:string}>('SELECT choice,reason FROM votes WHERE round_id=$1 AND actor=$2',[r!.id,c.member.id]);
  await query('INSERT INTO votes(round_id,actor,choice,reason) VALUES($1,$2,$3,$4) ON CONFLICT(round_id,actor) DO UPDATE SET choice=EXCLUDED.choice,reason=EXCLUDED.reason,at=now()',[r!.id,c.member.id,choice,reason]);
  await audit(t.id,c.member.id,old?'Vote changed':'Vote cast',JSON.stringify({round:r!.id,previous:old??null,choice,reason}));
- return reply(i,'Vote recorded','Your vote and reasoning are confidential to management.');}
+ await refreshPoll(c,t,r!);return reply(i,'Vote recorded','You voted for '+escapeText(pollLabel(r!,choice))+'.');}
  case 'vote-end':{
- const r=await currentRound(t);if(!r||r.status!=='open')err('No open round.');
- await query("UPDATE rounds SET status='ended',ended_at=now() WHERE id=$1",[r!.id]);await audit(t.id,c.member.id,'Ended voting');return voteResults(i,c,t);}
+ const r=await currentRound(t);if(!r||(r.status!=='open'&&!t.voting))err('No open vote.');
+ if(!c.manager&&r!.started_by!==c.member.id)err('Only management or the person who started the vote can stop it.');
+ await stopPoll(c,t,p,r!);await audit(t.id,c.member.id,'Stopped voting','Vote #'+r!.id);return reply(i,'Vote stopped','The poll was removed. Participant access was restored, and vote history is saved. Start another vote anytime.');}
  case 'recuse':{
  await query('INSERT INTO recusals(ticket_id,actor,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[t.id,c.member.id,s(i,'reason')]);
- const r=await currentRound(t);if(r?.status==='open'&&r.deadline.getTime()>Date.now())await query('DELETE FROM votes WHERE round_id=$1 AND actor=$2',[r.id,c.member.id]);
+ const r=await currentRound(t);if(r?.status==='open'&&r.deadline.getTime()>Date.now()){await query('DELETE FROM votes WHERE round_id=$1 AND actor=$2',[r.id,c.member.id]);await refreshPoll(c,t,r);}
  await audit(t.id,c.member.id,'Recused',s(i,'reason')!);break;}
  case 'verdict':{
+ if(t.voting)err('Stop voting before issuing a verdict.');
  const r=await currentRound(t);if(r?.status==='open'&&r.deadline.getTime()>Date.now())err('End voting before issuing a verdict.');
  const choice=s(i,'choice')!,reason=s(i,'reason')!;
  const previous=t.verdict;
@@ -434,6 +468,7 @@ client.on('interactionCreate',async(i:any)=>{
   const c=await context(i);
   if(i.isButton()||i.isStringSelectMenu()){
    const [ns,action,id]=i.customId.split(':');
+   if(ns==='poll'){await defer(i);return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i),{t,p}=await resolveTicket(i,fresh,id),r=await currentRound(t);if(!r||r.id!==i.customId.split(':')[3]||r.message_id!==i.message.id||t.channel_id!==i.channelId)err('This poll is no longer active.');return ticketCommand({deferred:i.deferred,replied:i.replied,editReply:(v:any)=>i.editReply(v),reply:(v:any)=>i.reply(v),options:{getString:(k:string)=>k==='choice'?action:null}},fresh,t,p,action==='stop'?'vote-end':'vote');}));}
    if(ns==='manager')return await managerAction(i,c,action);
    if(ns==='panel')return await panelAction(i,c,action,id);
    if(ns==='ticket')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>ticketButton(i,await context(i),action,id)));
@@ -441,6 +476,7 @@ client.on('interactionCreate',async(i:any)=>{
   }
   if(i.isModalSubmit()){
    const [ns,action,id,routeId,version]=i.customId.split(':');
+   if(ns==='pollform')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i),{t,p}=await resolveTicket(i,fresh,id);return ticketCommand({deferred:i.deferred,replied:i.replied,editReply:(v:any)=>i.editReply(v),reply:(v:any)=>i.reply(v),options:{getString:(k:string)=>val(i,k)}},fresh,t,p,'vote-start');}));
    if(ns==='form')return await serial('config:'+c.g.id,async()=>forms(i,await context(i),action,id,routeId,version));
    if(ns==='ticketform')return await serial('config:'+c.g.id,()=>serial('ticket:'+id,async()=>{const fresh=await context(i);const {t,p}=await resolveTicket(i,fresh,id);return ticketCommand(i,fresh,t,p,action,val(i,'value'));}));
    err('Unrecognized form.');
@@ -449,6 +485,7 @@ client.on('interactionCreate',async(i:any)=>{
   if(cmd==='ticket-history')return await history(i,c);
   if(cmd==='archive-attachment'){
    managerOnly(c);const t=await ticketById(c.g.id,idOnly(s(i,'case')!));if(!t)err('Case not found.');
+   if(t!.voting&&(t!.owner_id===c.member.id||t!.participants.includes(c.member.id)))err('This case is currently hidden during voting.');
    const file=await archivedAttachment(t!.id,s(i,'attachment')!);return await reply(i,'Private attachment','Archived attachment.',[],[file]);
   }
   const caseId=['export','reopen','delete','force-close'].includes(cmd)?s(i,'case')??undefined:undefined;
@@ -511,13 +548,20 @@ async function bindPrimaryOwner(){
   console.log('Appeal primary owner bound to guild '+g.id+'; synced '+(tickets.length-failed)+' ticket channels; '+failed+' failed.');
  });
 }
+let sweepingVotes=false;
+async function sweepVotes(){if(sweepingVotes)return;sweepingVotes=true;try{
+ const rows=(await query("SELECT t.id,t.guild_id FROM tickets t JOIN LATERAL (SELECT status,deadline,message_id,question FROM rounds WHERE ticket_id=t.id ORDER BY id DESC LIMIT 1) r ON true WHERE t.status='open' AND (r.status='open' AND (r.deadline<=now() OR (r.question IS NOT NULL AND r.message_id IS NULL)) OR (t.voting AND r.status<>'open')) LIMIT 100")).rows;
+ for(const x of rows)try{await serial('config:'+x.guild_id,()=>serial('ticket:'+x.id,async()=>{const g=client.guilds.cache.get(x.guild_id);if(!g)return;const t=await ticketById(x.guild_id,x.id);if(!t||t.status!=='open')return;const r=await currentRound(t);if(!r||!(r.status==='open'&&(r.deadline.getTime()<=Date.now()||(r.question&&!r.message_id))||t.voting&&r.status!=='open'))return;const member=await g.members.fetchMe(),cfg=await config(g.id),c:Ctx={g,member,cfg,manager:true,tier:'owner'},p=await getPanel(g.id,t.panel_id);await stopPoll(c,t,p,r);await audit(t.id,botId(),'Vote automatically stopped','Vote #'+r.id);}));}catch(e){console.warn('Vote recovery failed',x.id);}
+ }finally{sweepingVotes=false;}}
 client.once('clientReady',async()=>{
- try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');}
+ try{await register();await bindPrimaryOwner().catch(()=>console.warn('Primary owner setup could not complete.'));console.log('Appeal ready as '+client.user!.tag+'; '+commands.length+' slash commands registered.');void sweepVotes().catch(console.warn);setInterval(()=>void sweepVotes().catch(console.warn),30000).unref();}
  catch(e){console.error('Command registration failed',e);process.exit(1);}
 });
 client.on('error',e=>console.error('Discord client error',e.name));
 async function start(){
  await init();
+ // Legacy rounds were private command-only votes without a public poll. Preserve their votes, stop old sessions.
+ await query("UPDATE rounds SET status='ended',ended_at=now() WHERE status='open' AND question IS NULL");
  // Recover interrupted close attempts: leave locked/hidden channels for management to reopen.
  await query("UPDATE tickets SET status='closed',locked=true,close_reason=COALESCE(close_reason,'Interrupted close; review archive before deleting'),closed_at=now() WHERE status='closing'");
  startDashboard(client,webHandlers);
@@ -542,9 +586,9 @@ const webHandlers:DashboardContext<Ctx>={
   const pp=(await query('SELECT * FROM panels WHERE guild_id=$1 ORDER BY id DESC',[c.g.id])).rows as Panel[];
   const panels=pp.filter(p=>c.manager||p.staff_roles.some(r=>c.member.roles.cache.has(r)));
   const ids=panels.map(p=>p.id);
-  const rows=(await query("SELECT id,panel_id,route_label,owner_id,channel_id,status,claimed_by,locked,waiting,escalated,priority,verdict,created_at,closed_at FROM tickets WHERE guild_id=$1 AND (owner_id<>$2 OR $5::boolean) AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[]))) ORDER BY id DESC LIMIT 500",[c.g.id,c.member.id,c.manager,ids,c.tier==='owner'])).rows;
-  const stats=(await query("SELECT count(*) FILTER(WHERE status='open') AS open,count(*) FILTER(WHERE status IN ('closed','deleted')) AS archived,count(*) FILTER(WHERE verdict='accept') AS accepted,count(*) FILTER(WHERE verdict='deny') AS denied FROM tickets WHERE guild_id=$1 AND (owner_id<>$2 OR $5::boolean) AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[])))",[c.g.id,c.member.id,c.manager,ids,c.tier==='owner'])).rows[0];
-  const rounds=await query("SELECT r.ticket_id,r.deadline FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE t.guild_id=$1 AND (t.owner_id<>$2 OR $5::boolean) AND t.status='open' AND r.status='open' AND r.deadline>now() AND ($3::boolean OR t.panel_id=ANY($4::bigint[]))",[c.g.id,c.member.id,c.manager,ids,c.tier==='owner']);
+  const rows=(await query("SELECT id,panel_id,route_label,owner_id,channel_id,status,claimed_by,locked,waiting,escalated,priority,verdict,created_at,closed_at FROM tickets WHERE guild_id=$1 AND (NOT voting OR (owner_id<>$2 AND NOT ($2=ANY(participants)))) AND (owner_id<>$2 OR $5::boolean) AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[]))) ORDER BY id DESC LIMIT 500",[c.g.id,c.member.id,c.manager,ids,c.tier==='owner'])).rows;
+  const stats=(await query("SELECT count(*) FILTER(WHERE status='open') AS open,count(*) FILTER(WHERE status IN ('closed','deleted')) AS archived,count(*) FILTER(WHERE verdict='accept') AS accepted,count(*) FILTER(WHERE verdict='deny') AS denied FROM tickets WHERE guild_id=$1 AND (NOT voting OR (owner_id<>$2 AND NOT ($2=ANY(participants)))) AND (owner_id<>$2 OR $5::boolean) AND ($3::boolean OR (status='open' AND panel_id=ANY($4::bigint[])))",[c.g.id,c.member.id,c.manager,ids,c.tier==='owner'])).rows[0];
+  const rounds=await query("SELECT r.ticket_id,r.deadline FROM rounds r JOIN tickets t ON t.id=r.ticket_id WHERE t.guild_id=$1 AND (NOT t.voting OR (t.owner_id<>$2 AND NOT ($2=ANY(t.participants)))) AND (t.owner_id<>$2 OR $5::boolean) AND t.status='open' AND r.status='open' AND r.deadline>now() AND ($3::boolean OR t.panel_id=ANY($4::bigint[]))",[c.g.id,c.member.id,c.manager,ids,c.tier==='owner']);
   const allRoles=c.manager?await c.g.roles.fetch():null;
   const channels=c.manager?await c.g.channels.fetch():null;
   return {guild:{id:c.g.id,name:c.g.name},user:{id:c.member.id,name:c.member.displayName,manager:c.manager,tier:c.tier,admin:c.tier==='owner'||c.tier==='co-owner'||c.member.permissions.has(P.Administrator)},panels:c.manager?panels:panels.map(p=>({id:p.id,title:p.title})),tickets:rows,stats,rounds:rounds.rows,settings:c.manager?c.cfg:null,roles:allRoles?[...allRoles.values()].filter(r=>r.id!==c.g.id&&!r.managed).map(r=>({id:r.id,name:r.name})):[],channels:channels?[...channels.values()].filter(ch=>ch&&(ch.type===ChannelType.GuildText||ch.type===ChannelType.GuildCategory)).map(ch=>({id:ch!.id,name:ch!.name,type:ch!.type})):[]};
@@ -620,9 +664,11 @@ const webHandlers:DashboardContext<Ctx>={
   if(['add','remove','transfer'].includes(action))required('member',25);
   if(action==='move')required('category',25);
   if(['respond','note','opinion'].includes(action))required('message',3500);
-  if(['close','force-close','escalate','recuse','vote','verdict'].includes(action))required('reason',action==='verdict'?3000:action==='vote'?2000:1000);
+  if(['close','force-close','escalate','recuse','verdict'].includes(action))required('reason',action==='verdict'?3000:action==='vote'?2000:1000);
   if(action==='rename')required('name',65);
   if(action==='priority'&&!['Low','Normal','High','Urgent'].includes(body.level))err('Invalid priority.');
+  if(action==='vote'&&body.reason!==undefined&&(typeof body.reason!=='string'||body.reason.length>2000))err('Invalid reason.');
+  if(action==='vote-start')pollOptions(body);
   if(action==='vote'&&!choices.includes(body.choice))err('Invalid vote.');
   if(action==='verdict'&&!['accept','reduce','deny'].includes(body.choice))err('Invalid verdict.');
   if(action==='delete'&&body.confirm!=='DELETE')err('Type DELETE to confirm.');
@@ -641,7 +687,7 @@ const webHandlers:DashboardContext<Ctx>={
   if(!snapshots.length)err('No transcript is saved for this case.');
   return {name:'appeal-'+ticketNumber(t.id)+'.txt',attachment:Buffer.from(snapshots.map((x,n)=>'===== ARCHIVE '+(n+1)+' · '+x.created_at.toISOString()+' =====\n'+x.body).join('\n\n'))};
  },
- async audit(c){managerOnly(c);return {settings:(await query('SELECT actor,action,detail,at FROM guild_audit WHERE guild_id=$1 ORDER BY id DESC LIMIT 200',[c.g.id])).rows,cases:(await query('SELECT a.ticket_id,a.actor,a.action,a.detail,a.at FROM audit a JOIN tickets t ON t.id=a.ticket_id WHERE t.guild_id=$1 AND (t.owner_id<>$2 OR $3::boolean) ORDER BY a.id DESC LIMIT 200',[c.g.id,c.member.id,c.tier==='owner'])).rows};}
+ async audit(c){managerOnly(c);return {settings:(await query('SELECT actor,action,detail,at FROM guild_audit WHERE guild_id=$1 ORDER BY id DESC LIMIT 200',[c.g.id])).rows,cases:(await query('SELECT a.ticket_id,a.actor,a.action,a.detail,a.at FROM audit a JOIN tickets t ON t.id=a.ticket_id WHERE t.guild_id=$1 AND (NOT t.voting OR (t.owner_id<>$2 AND NOT ($2=ANY(t.participants)))) AND (t.owner_id<>$2 OR $3::boolean) ORDER BY a.id DESC LIMIT 200',[c.g.id,c.member.id,c.tier==='owner'])).rows};}
 };
 
 start().catch(e=>{console.error('Startup failed',e instanceof Error?e.name:'Error');process.exit(1);});
